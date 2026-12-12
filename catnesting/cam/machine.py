@@ -23,6 +23,7 @@ class Machine:
     home_z: float = 50.0
     clearance: float = 5.0
     notes: str = ""
+    kind: str = "router"          # router — фрезерный станок с ЧПУ; saw_center — пильный центр
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -61,7 +62,9 @@ def presets_dir() -> str:
 
 def default_machines() -> list[Machine]:
     return [Machine("KDT 2710", "h", "bl", "material", 2700, 2100),
-            Machine("Filato Optima", "v", "bl", "material", 2100, 2800)]
+            Machine("Filato Optima", "v", "bl", "material", 2100, 2800),
+            Machine("Пильный центр", "h", "bl", "material", 3800, 2200, kind="saw_center",
+                    notes="Заготовка под пильный центр: параметры и формат программы пока не заданы (см. ТЗ).")]
 
 
 def save_machine(m: Machine, folder: str | None = None) -> str:
@@ -100,6 +103,15 @@ def load_machines(folder: str | None = None) -> list[Machine]:
     """Сохранённые пользователем станки; если папка пуста — два стартовых пресета (создаются на диске)."""
     folder = folder or presets_dir()
     out = [m for _, m in _scan(folder)]
+    marker = os.path.join(folder, ".saw_center_seeded")
+    if out and not os.path.exists(marker) and not any(m.kind == "saw_center" for m in out):
+        sc = [m for m in default_machines() if m.kind == "saw_center"][0]      # один раз добавляем пильный центр
+        try:
+            save_machine(sc, folder)
+            open(marker, "w").close()
+        except OSError:
+            pass
+        out.append(sc)
     if not out:
         out = default_machines()
         for m in out:

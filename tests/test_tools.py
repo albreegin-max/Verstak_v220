@@ -22,3 +22,20 @@ def test_suggest_and_warn(tmp_path):
     short = Tool(diameter=8, cut_length=10)
     assert tool_warnings(short, 8, 16)
     assert not tool_warnings(ts[0], 8, 16)
+
+
+def test_machine_filter_and_kinds(tmp_path):
+    ts = load_tools(str(tmp_path / "t.json"))
+    ts.append(Tool("Только Filato", machine="Filato Optima", diameter=4, cut_length=30))
+    assert "Только Filato" not in [t.name for t in suggest_tools(ts, 8, 16, machine="KDT 2710")]
+    assert "Только Filato" in [t.name for t in suggest_tools(ts, 8, 16, machine="Filato Optima")]
+    prof = Tool("Фасонная", kind="profile", diameter=4, cut_length=30)
+    assert prof not in suggest_tools([prof], 8, 16)          # фасонные пока не подбираются
+
+
+def test_groups(tmp_path, monkeypatch):
+    from catnesting.cam import tools as T
+    monkeypatch.setattr(T, "groups_path", lambda: str(tmp_path / "g.json"))
+    assert T.load_groups([Tool(group="Спиральные")]) == ["Спиральные"]
+    T.save_groups(["А", "Б"])
+    assert T.load_groups([Tool(group="В")]) == ["А", "Б", "В"]

@@ -702,7 +702,7 @@ def nest_kits(entries, settings: SheetSettings, kits: int = 0, progress=None, ca
         for sh in r.sheets:
             for p in sh.placed:
                 p.group = base[p.group_index]
-        r.unplaced = [(base[next(i for i, b in enumerate(base) if b.parts is g.parts)], n, why)
+        r.unplaced = [(base[_find_base(base, g)], n, why)
                       for g, n, why in r.unplaced]
     used = len([sh for sh in res[0].sheets if sh.placed]) if res else 0
     info = {"kits": best_k, "sheets": used, "limit": limit, "limit_given": limit_given,
@@ -829,7 +829,7 @@ def nest_autofill(entries, settings: SheetSettings, progress=None, cancel=None, 
         cut = False
         cut_blocks = set()
         for g, n, _why in res[0].unplaced:
-            i = next((k for k, b in enumerate(final) if b.parts is g.parts), None)
+            i = _find_base(final, g)
             if i is None:
                 continue
             if i in st["c"] and st["c"][i] > 0:
@@ -845,7 +845,7 @@ def nest_autofill(entries, settings: SheetSettings, progress=None, cancel=None, 
         for sh in r.sheets:
             for p in sh.placed:
                 p.group = base[p.group_index]
-        r.unplaced = [(base[next(i for i, b in enumerate(base) if b.parts is g.parts)], n, why)
+        r.unplaced = [(base[_find_base(base, g)], n, why)
                       for g, n, why in r.unplaced]
     for i, q in st["c"].items():
         base[i].qty = q
@@ -855,6 +855,21 @@ def nest_autofill(entries, settings: SheetSettings, progress=None, cancel=None, 
     for r in res:
         r.auto_info = info
     return res, dict(st["c"])
+
+
+def _find_base(base, g) -> int:
+    """Индекс исходной позиции для группы из результата. Результат расчёта может прийти из другого процесса
+    (копии объектов), поэтому сравниваем не только по идентичности, но и по имени/размеру — а не падаем."""
+    for i, b in enumerate(base):
+        if b is g or b.parts is g.parts:
+            return i
+    for i, b in enumerate(base):
+        if b.name == g.name and abs(b.sample.area - g.sample.area) < 1e-6:
+            return i
+    for i, b in enumerate(base):
+        if b.name == g.name:
+            return i
+    return 0
 
 
 def dataclasses_replace(s, **kw):

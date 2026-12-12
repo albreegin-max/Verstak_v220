@@ -6,7 +6,9 @@ import os
 from dataclasses import asdict, dataclass, field, fields
 
 KINDS = {"straight": "Прямая", "spiral_up": "Спиральная позитивная", "spiral_down": "Спиральная негативная",
-         "compression": "Компрессионная"}
+         "compression": "Компрессионная", "diamond_corn": "Алмазная «кукуруза»",
+         "profile": "Фасонная (в разработке)", "combo": "Комбинированная (в разработке)", "custom": "Своя (в разработке)"}
+READY_KINDS = ("straight", "spiral_up", "spiral_down", "compression", "diamond_corn")   # остальные — задел на будущее
 PLUNGE = {"direct": "Прямое врезание", "ramp": "Наклоном зигзагом", "helix": "По спирали (для отверстий)"}
 MAT_GROUPS = ["ЛДСП", "МДФ", "Фанера", "ХДФ", "Массив", "Пластик"]
 
@@ -21,6 +23,7 @@ class Tool:
     step_z: float = 10.0                    # глубина за один проход
     step_over: float = 6.0                  # шаг при выборке площади, мм
     extra_depth: float = 0.2                # заглубление ниже материала (16 → 16.2)
+    machine: str = ""                       # станок, которому принадлежит фреза (у каждого свой набор и номера); пусто — любой
     number: int = 1                         # номер инструмента в станке
     rpm: float = 18000
     feed: float = 12000.0                   # мм/мин (в интерфейсе — м/мин)
@@ -47,6 +50,30 @@ class Tool:
 
 def tools_path() -> str:
     return os.path.join(os.path.expanduser("~"), "Documents", "CatNesting", "tools", "tools.json")
+
+
+def groups_path() -> str:
+    return os.path.join(os.path.dirname(tools_path()), "groups.json")
+
+
+def load_groups(tools: list[Tool] | None = None) -> list[str]:
+    """Группы фрез: сохранённый список + группы, которые уже есть у фрез."""
+    g: list[str] = []
+    try:
+        with open(groups_path(), encoding="utf-8") as f:
+            g = [str(x) for x in json.load(f)]
+    except (OSError, ValueError, TypeError):
+        pass
+    for t in tools or []:
+        if t.group and t.group not in g:
+            g.append(t.group)
+    return g or ["Концевые"]
+
+
+def save_groups(groups: list[str]):
+    os.makedirs(os.path.dirname(groups_path()), exist_ok=True)
+    with open(groups_path(), "w", encoding="utf-8") as f:
+        json.dump(groups, f, ensure_ascii=False, indent=2)
 
 
 def default_tools() -> list[Tool]:
@@ -80,11 +107,15 @@ def save_tools(tools: list[Tool], path: str | None = None):
         json.dump([asdict(t) for t in tools], f, ensure_ascii=False, indent=2)
 
 
-def suggest_tools(tools: list[Tool], diameter: float, thickness: float, material_group: str = "") -> list[Tool]:
+def suggest_tools(tools: list[Tool], diameter: float, thickness: float, material_group: str = "", machine: str = "") -> list[Tool]:
     """Фрезы, которые подходят: диаметр не больше заданного и режущая часть не короче толщины плиты (с запасом на заглубление);
     сначала самые подходящие — крупнее диаметром (быстрее и жёстче)."""
     ok = []
     for t in tools:
+        if machine and t.machine and t.machine != machine:
+            continue
+        if t.kind not in READY_KINDS:
+            continue
         if diameter > 0 and t.diameter > diameter + 1e-6:
             continue
         if t.cut_length + 1e-6 < thickness + t.extra_depth:

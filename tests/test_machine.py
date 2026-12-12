@@ -20,7 +20,7 @@ def test_layers():
 def test_presets_roundtrip(tmp_path):
     f = str(tmp_path)
     ms = load_machines(f)
-    assert {m.name for m in ms} == {"KDT 2710", "Filato Optima"}
+    assert {m.name for m in ms} == {"KDT 2710", "Filato Optima", "Пильный центр"}
     m = Machine("Мой станок", "v", "tr", "table", 3000, 1500)
     save_machine(m, f)
     back = {x.name: x for x in load_machines(f)}

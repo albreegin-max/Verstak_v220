@@ -301,10 +301,22 @@ class MainWindow(QMainWindow):
                                                "Чертежи и карты: габариты, спецификации, карты сверловки, печать.\n"
                                                "Раздел в разработке — пока здесь пусто."))
         self.stack.addWidget(split)
+        self.stack.addWidget(self._placeholder("Рейсшина",
+                                               "Модуль черчения (как в Corel и AutoCAD): линии, дуги, размеры, слои, правка контуров деталей.\n"
+                                               "Раздел в разработке — пока здесь пусто."))
         from .cam_tab import CamTab
         self.cam_tab = CamTab(self._cam_context)
         self.cam_tab.machines_requested.connect(self.open_machines)
         self.stack.addWidget(self.cam_tab)
+        self.stack.addWidget(self._placeholder("Постобработка и сборка",
+                                               "Готовые программы под станок, проверка и сборка изделия.\n"
+                                               "Раздел в разработке — пока здесь пусто."))
+        self.stack.addWidget(self._placeholder("Упаковка",
+                                               "Упаковочные листы, маркировка деталей, комплектация заказа.\n"
+                                               "Раздел в разработке — пока здесь пусто."))
+        self.stack.addWidget(self._placeholder("Отчёт",
+                                               "Итоговые отчёты по заказу: детали, материалы, смета, программы.\n"
+                                               "Раздел в разработке — пока здесь пусто."))
         self.stack.setCurrentIndex(2)
         self.setCentralWidget(self.stack)
         # Принимает файлы всё окно; дочерние виджеты пропускают их наверх
@@ -595,7 +607,7 @@ class MainWindow(QMainWindow):
         self.maintabs.setExpanding(False)
         self.maintabs.setDrawBase(False)
         self.maintabs.setFocusPolicy(Qt.NoFocus)
-        for name in ("Конструктор", "Чертежи", "Раскладка", "ЧПУ"):
+        for name in ("Конструктор", "Чертежи", "Раскладка", "Рейсшина", "ЧПУ", "Постобработка и сборка", "Упаковка", "Отчёт"):
             self.maintabs.addTab(name)
         self.maintabs.setCurrentIndex(2)
         self.maintabs.currentChanged.connect(self._on_maintab)
@@ -2484,7 +2496,7 @@ class MainWindow(QMainWindow):
 
     def _on_maintab(self, i: int):
         self.stack.setCurrentIndex(i)
-        if i == 3:
+        if i == 4:
             self.cam_tab.refresh()
 
     def _cam_context(self) -> dict:
@@ -2494,7 +2506,7 @@ class MainWindow(QMainWindow):
                 "diameter": (m.tool_diameter if m else 0.0)}
 
     def go_cnc(self):
-        self.maintabs.setCurrentIndex(3)
+        self.maintabs.setCurrentIndex(4)
 
     def open_machines(self):
         from .machine_dialog import MachineDialog
