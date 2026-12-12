@@ -75,11 +75,10 @@ def save_machine(m: Machine, folder: str | None = None) -> str:
 
 
 def delete_machine(name: str, folder: str | None = None) -> bool:
-    for p, m in _scan(folder or presets_dir()):
-        if m.name == name:
-            os.remove(p)
-            return True
-    return False
+    found = [p for p, m in _scan(folder or presets_dir()) if m.name == name]
+    for p in found:
+        os.remove(p)
+    return bool(found)
 
 
 def _scan(folder: str):
@@ -90,9 +89,11 @@ def _scan(folder: str):
             p = os.path.join(folder, fn)
             try:
                 with open(p, encoding="utf-8") as f:
-                    yield p, Machine.from_dict(json.load(f))
+                    data = json.load(f)
+                m = Machine.from_dict(data)
             except Exception:  # noqa: BLE001
                 continue
+            yield p, m          # файл уже закрыт: на Windows открытый файл нельзя удалить
 
 
 def load_machines(folder: str | None = None) -> list[Machine]:
