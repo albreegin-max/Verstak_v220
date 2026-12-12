@@ -1,6 +1,8 @@
 """Вкладка «ЧПУ»: станок, фрезы, режимы создания траекторий, список траекторий. Этап 1 (каркас)."""
 from __future__ import annotations
 
+import os
+
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
@@ -9,6 +11,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
 
 from ..cam.machine import ORIENT, ORIGINS, Z_REFS, load_machines
 from ..cam.tools import KINDS, MAT_GROUPS, PLUNGE, READY_KINDS, Tool, load_groups, load_tools, save_groups, save_tools
+from ..cam.paths import PLUNGE_NAME, PLUNGE_SYMBOL, SIDES, CamPath, default_path, extract_loops, path_warnings, paths_program, sheet_signature
+from .path_view import PathView
 from .widgets import Section
 
 
@@ -243,6 +247,72 @@ class ToolDialog(QDialog):
         return t
 
 
+class PathDialog(QDialog):
+    """Правка траектории: фреза, сторона, направление, врезание, подачи, глубина."""
+
+    def __init__(self, path: CamPath, tools: list[Tool], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Траектория")
+        self.setMinimumWidth(420)
+        self.p = path
+        self.tools = tools
+        f = QFormLayout()
+        self.name = QLineEdit(path.name)
+        self.tool = QComboBox()
+        for i, t in enumerate(tools):
+            self.tool.addItem(t.title, i)
+            if t is path.tool or (t.name == path.tool.name and t.number == path.tool.number):
+                self.tool.setCurrentIndex(i)
+        self.side = QComboBox()
+        for k, v in SIDES.items():
+            self.side.addItem(v, k)
+        self.side.setCurrentIndex(max(0, self.side.findData(path.side)))
+        self.climb = QComboBox()
+        self.climb.addItems(["Встречное", "Попутное"])
+        self.climb.setCurrentIndex(1 if path.climb else 0)
+        self.plunge = QComboBox()
+        for k, v in PLUNGE.items():
+            self.plunge.addItem(PLUNGE_SYMBOL.get(k, "") + " " + v, k)
+        self.plunge.setCurrentIndex(max(0, self.plunge.findData(path.plunge)))
+        self.thick = _d(0.1, 200, path.thickness)
+        self.extra = _d(0, 5, path.extra, 2, " мм", 0.1)
+        self.last = _d(0, 20, path.last_pass, 2)
+        self.feed = _d(0, 60, (path.feed or path.tool.feed) / 1000.0, 2, " м/мин", 0.5)
+        self.pfeed = _d(0, 60, (path.plunge_feed or path.tool.plunge_feed) / 1000.0, 2, " м/мин", 0.5)
+        f.addRow("Название", self.name)
+        f.addRow("Фреза", self.tool)
+        f.addRow("Сторона", self.side)
+        f.addRow("Фрезерование", self.climb)
+        f.addRow("Врезание", self.plunge)
+        f.addRow("Толщина плиты", self.thick)
+        f.addRow("Доп. глубина", self.extra)
+        f.addRow("Толщина последнего прохода", self.last)
+        f.addRow("Подача резания", self.feed)
+        f.addRow("Подача врезания", self.pfeed)
+        lay = QVBoxLayout(self)
+        lay.addLayout(f)
+        self.lb = QLabel()
+        self.lb.setWordWrap(True)
+        lay.addWidget(self.lb)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def apply(self):
+        p = self.p
+        p.name = self.name.text().strip() or p.name
+        p.tool = self.tools[self.tool.currentData()]
+        p.side = self.side.currentData()
+        p.climb = self.climb.currentIndex() == 1
+        p.plunge = self.plunge.currentData()
+        p.thickness = self.thick.value()
+        p.depth_extra = self.extra.value()
+        p.last_pass = self.last.value()
+        p.feed = self.feed.value() * 1000.0
+        p.plunge_feed = self.pfeed.value() * 1000.0
+
+
 class CamTab(QWidget):
     """Левая колонка: красная кнопка, станок, фрезы, режим; в центре — лист; справа — список траекторий."""
     back_requested = Signal()
@@ -283,11 +353,36 @@ class CamTab(QWidget):
         self.info.setWordWrap(True)
         self.info.setTextFormat(Qt.RichText)
         mid.addWidget(self.info)
-        self.view_hint = QLabel("<h2>Лист с траекториями</h2><p>Здесь будет раскладка со слоями, траектории с пятном фрезы,<br>"
-                                "стрелками направления и значками врезания.<br><br>"
-                                "<i>Раздел в разработке: этап 1 — станок и база фрез; дальше — траектории.</i></p>")
-        self.view_hint.setAlignment(Qt.AlignCenter)
-        mid.addWidget(self.view_hint, 1)
+        bar = QHBoxLayout()
+        self.cb_sheet = QComboBox()
+        self.cb_sheet.currentIndexChanged.connect(self._sheet_changed)
+        bar.addWidget(QLabel("Лист:"))
+        bar.addWidget(self.cb_sheet)
+        self.chk_outer = QCheckBox("Внешние")
+        self.chk_inner = QCheckBox("Отверстия и пазы")
+        for c, k in ((self.chk_outer, "outer"), (self.chk_inner, "inner")):
+            c.setChecked(True)
+            c.toggled.connect(lambda on, kk=k: self.view.set_kind_visible(kk, on))
+            bar.addWidget(c)
+        b_all = QPushButton("Выбрать всё")
+        b_all.clicked.connect(self._select_all)
+        self.btn_start = QPushButton("Точка врезания")
+        self.btn_start.setCheckable(True)
+        self.btn_start.setToolTip("Включите и кликните рядом с вершиной контура траектории — врезание начнётся там")
+        self.btn_start.toggled.connect(lambda on: setattr(self.view, "mode", "start" if on else "select"))
+        b_fit = QPushButton("Показать всё")
+        b_fit.clicked.connect(lambda: self.view.fit())
+        for b in (b_all, self.btn_start, b_fit):
+            bar.addWidget(b)
+        bar.addStretch(1)
+        mid.addLayout(bar)
+        self.view = PathView()
+        self.view.selection_changed.connect(self._selection)
+        self.view.start_picked.connect(self._start_picked)
+        mid.addWidget(self.view, 1)
+        self.lb_sel = QLabel("Выделите контуры кликом или рамкой (слева направо — целиком внутри рамки), выберите фрезу и нажмите «Создать траектории».")
+        self.lb_sel.setWordWrap(True)
+        mid.addWidget(self.lb_sel)
         root.addLayout(mid, 1)
         # --- правая колонка: траектории
         right = QVBoxLayout()
@@ -295,11 +390,26 @@ class CamTab(QWidget):
         self.paths = QListWidget()
         self.paths.setDragDropMode(QAbstractItemView.InternalMove)
         self.paths.setMinimumWidth(260)
+        self.paths.model().rowsMoved.connect(self._order_changed)
+        self.paths.itemDoubleClicked.connect(lambda *_: self._edit_path())
         right.addWidget(self.paths, 1)
+        row = QHBoxLayout()
+        for text, fn in (("Изменить", self._edit_path), ("Удалить", self._del_path)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        right.addLayout(row)
+        self.btn_save = QPushButton("Сохранить G-код…")
+        self.btn_save.clicked.connect(self._save_program)
+        right.addWidget(self.btn_save)
         w = QWidget()
-        w.setFixedWidth(280)
+        w.setFixedWidth(300)
         w.setLayout(right)
         root.addWidget(w)
+        self.sheet_paths: dict[int, list[CamPath]] = {}
+        self.sheet_loops: dict[int, list] = {}
+        self._sig = ""
+        self._ctx: dict = {}
         self.refresh()
 
     # ----- разделы
@@ -393,6 +503,7 @@ class CamTab(QWidget):
         self._fill_tools()
         c = self.get_context() or {}
         th, dia = c.get("thickness", 0) or 0, c.get("diameter", 0) or 0
+        self._load_sheets(c)
         self.info.setText(f"Материал: <b>{c.get('material', '—')}</b> · толщина плиты: <b>{th:g} мм</b> · "
                           f"диаметр фрезы по раскладке: <b>{dia:g} мм</b>" + ("" if th else
                           " <span style='color:#e0a040'>— толщина не задана (Материалы → Толщина)</span>"))
@@ -495,6 +606,178 @@ class CamTab(QWidget):
         if hasattr(self, "lb_mode"):
             self.lb_mode.setText(txt)
 
+    # ----- листы, контуры, траектории
+    def _load_sheets(self, c: dict):
+        sheets = c.get("sheets") or []
+        sig = "#".join(sheet_signature(x) for x in sheets) + f"@{c.get('material')}@{c.get('sheet_w')}x{c.get('sheet_h')}"
+        self._ctx = c
+        if sig != self._sig:
+            if self._sig and any(self.sheet_paths.values()):
+                self.lb_sel.setText("Раскладка изменилась — траектории сброшены.")
+            self._sig = sig
+            self.sheet_paths = {}
+            self.sheet_loops = {i: extract_loops(x, i) for i, x in enumerate(sheets)}
+            cur = self.cb_sheet.currentIndex()
+            self.cb_sheet.blockSignals(True)
+            self.cb_sheet.clear()
+            for i in range(len(sheets)):
+                self.cb_sheet.addItem(f"Лист {i + 1}", i)
+            self.cb_sheet.setCurrentIndex(min(max(cur, 0), max(0, len(sheets) - 1)))
+            self.cb_sheet.blockSignals(False)
+            self._sheet_changed()
+        elif not sheets:
+            self.view.set_data(c.get("sheet_w") or 2800, c.get("sheet_h") or 2070, [], [])
+
+    def _cur_sheet(self) -> int:
+        return max(0, self.cb_sheet.currentIndex())
+
+    def _sheet_changed(self, *_):
+        i = self._cur_sheet()
+        c = self._ctx
+        self.view.set_data(c.get("sheet_w") or 2800, c.get("sheet_h") or 2070, self.sheet_loops.get(i, []),
+                           self.sheet_paths.get(i, []))
+        self._fill_paths()
+
+    def _select_all(self):
+        self.view.select_ids([i for i, it in self.view.items_by_id.items() if it.isVisible()])
+
+    def _selection(self, ids: list):
+        n_out = sum(1 for i in ids if self.view.loops[i].kind == "outer")
+        self.lb_sel.setText(f"Выбрано контуров: {len(ids)} (внешних {n_out}, отверстий {len(ids) - n_out}). "
+                            "Выберите фрезу в списке и нажмите «Создать траектории».")
+
+    def _fill_paths(self):
+        self.paths.blockSignals(True)
+        self.paths.clear()
+        for k, p in enumerate(self.sheet_paths.get(self._cur_sheet(), [])):
+            self.paths.addItem(f"{k + 1}. {p.name}  {PLUNGE_SYMBOL.get(p.plunge, '')}  Ø{p.tool.diameter:g} №{p.tool.number}")
+            self.paths.item(k).setData(Qt.UserRole, k)
+            self.paths.item(k).setIcon(kind_icon(p.tool.kind, 24))
+        self.paths.blockSignals(False)
+
+    def _refresh_view(self):
+        i = self._cur_sheet()
+        sel = self.view.selected_ids()
+        self.view.set_data(self._ctx.get("sheet_w") or 2800, self._ctx.get("sheet_h") or 2070, self.sheet_loops.get(i, []),
+                           self.sheet_paths.get(i, []), keep_view=True)
+        self.view.select_ids([x for x in sel])
+        self._fill_paths()
+
+    def _order_changed(self, *_):
+        i = self._cur_sheet()
+        old = self.sheet_paths.get(i, [])
+        order = [int(self.paths.item(r).data(Qt.UserRole)) for r in range(self.paths.count())]
+        if sorted(order) == list(range(len(old))):
+            self.sheet_paths[i] = [old[k] for k in order]
+        self._refresh_view()
+
+    def _chosen_tool(self):
+        it = self.lst_tools.currentItem()
+        return self.tools[int(it.data(Qt.UserRole))] if it is not None else None
+
     def _make(self):
-        QMessageBox.information(self, "Создание траекторий", "Создание траекторий — следующий этап разработки (ТЗ записано в docs/CAM_SPEC.md).\n"
-                                "Пока можно настроить станок и базу фрез; быстрый G-код — в «Раскладке» (Сохранить → G-код).")
+        if self.mode != "manual":
+            QMessageBox.information(self, "Режим создания траекторий",
+                                    "Полуавтомат и автомат — следующие этапы разработки. Пока работает ручной режим.")
+            return
+        ids = self.view.selected_ids()
+        if not ids:
+            QMessageBox.information(self, "Создание траекторий", "Выделите контуры на листе: кликом или рамкой.")
+            return
+        tool = self._chosen_tool()
+        if tool is None:
+            QMessageBox.information(self, "Создание траекторий", "Выберите фрезу в списке инструментов.")
+            return
+        c = self._ctx
+        th = c.get("thickness") or 0.0
+        if th <= 0:
+            th = 16.0
+            QMessageBox.information(self, "Толщина плиты", "Толщина материала не задана — принято 16 мм (Материалы → Толщина).")
+        from ..cam.tools import tool_warnings
+        w = tool_warnings(tool, c.get("diameter") or 0.0, th)
+        if tool.kind not in READY_KINDS:
+            w.append("Этот тип фрезы пока не рабочий: траектория строится как для прямой.")
+        if w and QMessageBox.question(self, "Проверьте фрезу", "\n".join(w) + "\n\nВы уверены?") != QMessageBox.Yes:
+            return
+        i = self._cur_sheet()
+        lst = self.sheet_paths.setdefault(i, [])
+        have = {p.loop.id for p in lst}
+        made = skipped = 0
+        loops = {l.id: l for l in self.sheet_loops.get(i, [])}
+        order = sorted(ids, key=lambda k: (0 if loops[k].kind == "inner" else 1, -loops[k].bbox[3], loops[k].bbox[0]))   # отверстия, затем контуры сверху вниз
+        for k in order:
+            if k in have:
+                continue
+            p = default_path(loops[k], tool, th, climb=tool.clockwise)
+            if p.contour() is None:
+                skipped += 1
+                continue
+            lst.append(p)
+            made += 1
+        self._refresh_view()
+        msg = f"Создано траекторий: {made}."
+        if skipped:
+            msg += f" Не создано {skipped}: фреза Ø{tool.diameter:g} не помещается в контур."
+        self.lb_sel.setText(msg)
+
+    def _edit_path(self):
+        r = self.paths.currentRow()
+        lst = self.sheet_paths.get(self._cur_sheet(), [])
+        if not (0 <= r < len(lst)):
+            return
+        d = PathDialog(lst[r], self.tools, self)
+        if d.exec() == QDialog.Accepted:
+            d.apply()
+            self._refresh_view()
+
+    def _del_path(self):
+        r = self.paths.currentRow()
+        lst = self.sheet_paths.get(self._cur_sheet(), [])
+        if 0 <= r < len(lst):
+            del lst[r]
+            self._refresh_view()
+
+    def _start_picked(self, k: int, vertex: int):
+        lst = self.sheet_paths.get(self._cur_sheet(), [])
+        if 0 <= k < len(lst):
+            lst[k].start = vertex
+            self._refresh_view()
+            self.lb_sel.setText(f"Точка врезания траектории {k + 1} перенесена.")
+
+    def _save_program(self):
+        from PySide6.QtWidgets import QFileDialog
+        from ..cam.post import Post
+        from .cam_dialog import list_posts
+        i = self._cur_sheet()
+        lst = self.sheet_paths.get(i, [])
+        if not lst:
+            QMessageBox.information(self, "Программа", "Нет траекторий на этом листе.")
+            return
+        m = self.machines[self.cb_machine.currentIndex()] if self.machines else None
+        posts = list_posts()
+        pick = None
+        if m is not None and m.post:
+            pick = next((path for _t, path in posts if os.path.basename(path) == m.post), None)
+        if pick is None and posts:
+            from PySide6.QtWidgets import QInputDialog
+            names = [t for t, _ in posts]
+            n, ok = QInputDialog.getItem(self, "Пост-процессор", "Выберите пост (или задайте в «Станки…»):", names, 0, False)
+            if not ok:
+                return
+            pick = posts[names.index(n)][1]
+        if pick is None:
+            QMessageBox.information(self, "Программа", "Не найден пост-процессор.")
+            return
+        post = Post.from_file(pick)
+        c = self._ctx
+        text, warns = paths_program(lst, post, f"{c.get('material', 'sheet')} лист {i + 1}", c.get("sheet_w") or 0, c.get("sheet_h") or 0,
+                                    m, m.home_z if m else 50.0, m.clearance if m else 5.0)
+        if not text:
+            QMessageBox.warning(self, "Программа", "\n".join(warns) or "Пустая программа.")
+            return
+        fn, _ = QFileDialog.getSaveFileName(self, "Сохранить программу", f"лист_{i + 1}.{post.extension}", f"*.{post.extension}")
+        if not fn:
+            return
+        with open(fn, "w", encoding="ascii", newline="") as fh:
+            fh.write(text)
+        QMessageBox.information(self, "Программа", f"Сохранено: {fn}" + ("\n\n" + "\n".join(warns) if warns else ""))
