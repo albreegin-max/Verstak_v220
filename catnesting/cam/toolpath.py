@@ -1,0 +1,254 @@
+"""Траектория фрезы по раскладке листа: смещение контура на радиус фрезы, проходы по глубине, порядок обхода."""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, replace
+
+import numpy as np
+
+from ..export.writers import sheet_loops
+from ..export.simplify import fit_arcs
+from .post import Move, Post, ToolInfo
+
+
+@dataclass
+class CamSettings:
+    """Значения по умолчанию взяты из рабочего проекта пользователя в ArtCAM (фреза 8 мм, 18000 об/мин, 12 м/мин, шаг по Z 10,
+    последний проход 1 мм, встречное фрезерование, врезание по рампе зигзагом, безопасная Z 50, порядок «сверху вниз»)."""
+    tool_diameter: float = 8.0
+    tool_number: int = 1
+    tool_desc: str = "Frez"
+    rpm: float = 18000
+    feed: float = 12000.0          # мм/мин по контуру (12 м/мин)
+    plunge_feed: float = 12000.0   # мм/мин при врезании
+    thickness: float = 16.0
+    overcut: float = 0.2           # заглубление ниже плиты, мм (Z=0 — верх плиты): глубина 16,2 при толщине 16
+    max_step: float = 10.0         # шаг по Z (макс. глубина за проход)
+    last_pass: float = 1.0         # толщина последнего прохода (0 — не выделять)
+    clearance: float = 5.0         # высота быстрых перемещений над плитой (без рампы)
+    home_z: float = 50.0           # безопасная высота (в посте [ZH])
+    flat_tol: float = 0.01         # точность разбиения кривых на отрезки
+    arc_tol: float = 0.025         # допуск замены отрезков дугами G2/G3
+    arcs: bool = True
+    holes_first: bool = True
+    climb: bool = False            # False — встречное фрезерование (как в ArtCAM «Встречное»), True — попутное
+    order: str = "top_down"        # top_down (сверху вниз) | nearest (ближайший сосед)
+    ramp: bool = True              # врезание по рампе зигзагом вместо вертикального
+    ramp_angle: float = 60.0       # макс. угол врезания, °
+    ramp_len: float = 10.0         # макс. длина рампы, мм
+    ramp_start: float = 1.0        # начальная высота врезания над уровнем, мм
+
+
+def _area(p: np.ndarray) -> float:
+    x, y = p[:, 0], p[:, 1]
+    return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+
+
+def loop_points(segs, tol: float) -> np.ndarray:
+    pts = []
+    for s in segs:
+        a = np.asarray(s.flatten(tol), float)
+        pts.extend(a if not pts else a[1:])
+    p = np.array(pts)
+    if len(p) > 1 and np.allclose(p[0], p[-1], atol=1e-6):
+        p = p[:-1]
+    keep = [0] + [i for i in range(1, len(p)) if np.hypot(*(p[i] - p[i - 1])) > 1e-6]
+    return p[keep]
+
+
+def offset_loop(pts: np.ndarray, d: float):
+    """Смещение замкнутого контура на d (d>0 — наружу, d<0 — внутрь). Скругление на выпуклых углах.
+    Возвращает None, если контур схлопнулся (отверстие меньше фрезы)."""
+    p = np.asarray(pts, float)
+    if _area(p) < 0:
+        p = p[::-1]
+    n = len(p)
+    e = np.roll(p, -1, axis=0) - p
+    ln = np.hypot(e[:, 0], e[:, 1])
+    e = e / ln[:, None]
+    nor = np.stack([e[:, 1], -e[:, 0]], axis=1)          # наружная нормаль для контура против часовой
+    out = []
+    for i in range(n):
+        n1, n2 = nor[i - 1], nor[i]
+        cross = e[i - 1][0] * e[i][1] - e[i - 1][1] * e[i][0]
+        dot = float(n1 @ n2)
+        v = p[i]
+        if cross * d > 1e-9:                              # внешний угол — дуга
+            a1, a2 = math.atan2(n1[1], n1[0]), math.atan2(n2[1], n2[0])
+            da = (a2 - a1 + math.pi) % (2 * math.pi) - math.pi
+            k = max(1, int(abs(da) / math.radians(8)))
+            for j in range(k + 1):
+                a = a1 + da * j / k
+                out.append(v + d * np.array([math.cos(a), math.sin(a)]))
+        else:                                             # внутренний угол — пересечение смещённых прямых
+            den = 1.0 + dot
+            out.append(v + d * (n1 + n2) / max(den, 0.05))
+    q = np.array(out)
+    if d < 0 and not _clear_of(q, p, -d):
+        return None
+    return q
+
+
+def _clear_of(q: np.ndarray, p: np.ndarray, dist: float) -> bool:
+    """Все точки q лежат внутри p и не ближе dist (с допуском) к его границе — иначе контур схлопнулся."""
+    a = p
+    b = np.roll(p, -1, axis=0)
+    ab = b - a
+    L2 = np.maximum((ab ** 2).sum(1), 1e-12)
+    qa = q[:, None, :] - a[None, :, :]
+    t = np.clip((qa * ab[None]).sum(2) / L2[None], 0, 1)
+    proj = a[None] + t[..., None] * ab[None]
+    dmin = np.hypot(*(q[:, None, :] - proj).transpose(2, 0, 1)).min(1)
+    if (dmin < dist * 0.95).any():
+        return False
+    inside = np.zeros(len(q), bool)                       # чётно-нечётный тест луча
+    for (x1, y1), (x2, y2) in zip(a, b):
+        cond = (y1 > q[:, 1]) != (y2 > q[:, 1])
+        xi = x1 + (q[:, 1] - y1) * (x2 - x1) / (y2 - y1 + 1e-18)
+        inside ^= cond & (q[:, 0] < xi)
+    return bool(inside.all())
+
+
+def _closest_rotate(q: np.ndarray, pt: np.ndarray) -> np.ndarray:
+    k = int(np.argmin(np.hypot(q[:, 0] - pt[0], q[:, 1] - pt[1])))
+    return np.roll(q, -k, axis=0)
+
+
+def sheet_toolpaths(sheet, cs: CamSettings):
+    """-> (контуры [(точки, замкнут)], предупреждения). Порядок: отверстия, затем внешние контуры (ближайший сосед)."""
+    r = cs.tool_diameter / 2.0
+    warn: list[str] = []
+    holes, outers = [], []
+    for layer, segs in sheet_loops(sheet):
+        pts = loop_points(segs, cs.flat_tol)
+        if len(pts) < 3:
+            continue
+        q = offset_loop(pts, r if layer == "CUT_OUTER" else -r)
+        if q is None:
+            warn.append(f"Отверстие {abs(_area(pts)):.0f} мм² меньше фрезы Ø{cs.tool_diameter:g} — пропущено")
+            continue
+        # попутное фрезерование: наружный контур — против часовой, отверстие — по часовой
+        ccw = _area(q) > 0
+        want_ccw = (layer == "CUT_OUTER") == cs.climb
+        if ccw != want_ccw:
+            q = q[::-1]
+        (outers if layer == "CUT_OUTER" else holes).append(q)
+
+    def order(loops, start):
+        if cs.order == "top_down":                       # сверху вниз, внутри ряда слева направо
+            res = sorted(loops, key=lambda q: (-round(float(q[:, 1].max()), 0), float(q[:, 0].min())))
+            res = [_closest_rotate(q, (float(q[:, 0].min()), float(q[:, 1].max()))) for q in res]
+            return res, (res[-1][0] if res else np.array(start, float))
+        left, res, cur = list(loops), [], np.array(start, float)
+        while left:
+            k = min(range(len(left)), key=lambda i: float(np.min(np.hypot(left[i][:, 0] - cur[0], left[i][:, 1] - cur[1]))))
+            q = _closest_rotate(left.pop(k), cur)
+            res.append(q)
+            cur = q[0]
+        return res, cur
+
+    seq, cur = [], (0.0, 0.0)
+    if cs.holes_first:
+        h, cur = order(holes, cur)
+        seq += h
+    o, cur = order(outers, cur)
+    seq += o
+    if not cs.holes_first:
+        h, cur = order(holes, cur)
+        seq += h
+    return [(q, True) for q in seq], warn
+
+
+def passes(depth: float, step: float, last: float = 0.0) -> list[float]:
+    """Уровни Z (отрицательные). Последний проход толщиной `last` отдельно, остальное — равными шагами не больше `step`."""
+    if last > 0 and depth > last + 0.05:
+        rough = depth - last
+        n = max(1, math.ceil(rough / step - 1e-9))
+        return [-rough * (k + 1) / n for k in range(n)] + [-depth]
+    n = max(1, math.ceil(depth / step - 1e-9))
+    return [-depth * (k + 1) / n for k in range(n)]
+
+
+def _bulge_move(p0, p1, b: float, f=None) -> Move:
+    c = np.asarray(p1, float) - np.asarray(p0, float)
+    L = float(np.hypot(*c))
+    r = L * (1 + b * b) / (4 * abs(b))
+    nrm = np.array([-c[1], c[0]]) / L
+    ctr = (np.asarray(p0, float) + np.asarray(p1, float)) / 2 + nrm * (L / 2) * (1 - b * b) / (2 * b)
+    return Move("ccw" if b > 0 else "cw", x=float(p1[0]), y=float(p1[1]), i=float(ctr[0] - p0[0]), j=float(ctr[1] - p0[1]),
+                r=(r if abs(b) <= 1 else -r), f=f)
+
+
+def _cut_loop(q: np.ndarray, cs: CamSettings, z: float | None) -> list[Move]:
+    """Замкнутый контур, начиная с q[0], на текущей глубине: дуги G2/G3 там, где отрезки ложатся на дугу."""
+    pts = np.vstack([q, q[:1]])
+    if not cs.arcs:
+        return [Move("feed", x=float(x), y=float(y), f=cs.feed) for x, y in pts[1:]]
+    fa = fit_arcs(pts, cs.arc_tol)
+    mv = []
+    for k, (pt, b) in enumerate(fa):
+        end = fa[k + 1][0] if k + 1 < len(fa) else pts[-1]
+        if abs(b) < 1e-9 or float(np.hypot(*(np.asarray(end) - np.asarray(pt)))) < 1e-6:
+            mv.append(Move("feed", x=float(end[0]), y=float(end[1]), f=cs.feed))
+        else:
+            mv.append(_bulge_move(pt, end, b, cs.feed))
+    return mv
+
+
+def _ramp_index(q: np.ndarray, want: float) -> int:
+    """Индекс точки контура на расстоянии ~want мм (по длине) от q[0]."""
+    d = np.hypot(*(np.roll(q, -1, axis=0) - q).T)
+    cum = np.cumsum(d)
+    total = float(cum[-1])
+    want = min(want, total / 2.0)
+    k = int(np.searchsorted(cum, want))
+    return max(1, min(k + 1, len(q) - 1))
+
+
+def contour_moves(loops, cs: CamSettings) -> list[Move]:
+    mv: list[Move] = []
+    zs = passes(cs.thickness + cs.overcut, cs.max_step, cs.last_pass)
+    tan = math.tan(math.radians(max(1.0, min(cs.ramp_angle, 89.0))))
+    for q, closed in loops:
+        mv.append(Move("rapid", z=cs.home_z))
+        mv.append(Move("rapid", x=float(q[0][0]), y=float(q[0][1])))
+        if not (cs.ramp and len(q) > 4):
+            mv.append(Move("rapid", z=cs.clearance))
+            for z in zs:
+                mv.append(Move("feed", z=z, f=cs.plunge_feed))
+                mv += _cut_loop(q, cs, z)
+            mv.append(Move("rapid", z=cs.home_z))
+            continue
+        k = _ramp_index(q, cs.ramp_len)                 # рампа идёт вдоль первых ~ramp_len мм контура
+        rlen = float(np.sum(np.hypot(*(q[1:k + 1] - q[:k]).T)))
+        z_prev = cs.ramp_start
+        mv.append(Move("rapid", z=cs.ramp_start))
+        at = 0                                          # где стоим: 0 — в начале контура, k — в конце рампы
+        for z in zs:
+            dz = z_prev - z
+            legs = max(1, math.ceil(dz / max(rlen * tan, 1e-6) - 1e-9))
+            for n in range(1, legs + 1):
+                zz = z_prev - dz * n / legs
+                idx = range(1, k + 1) if at == 0 else range(k - 1, -1, -1)
+                pts = [q[i] for i in idx]
+                for m, pt in enumerate(pts):
+                    t = (m + 1) / len(pts)
+                    zi = (z_prev - dz * (n - 1) / legs) + (zz - (z_prev - dz * (n - 1) / legs)) * t
+                    mv.append(Move("feed", x=float(pt[0]), y=float(pt[1]), z=float(zi), f=cs.plunge_feed))
+                at = k if at == 0 else 0
+            loop = np.roll(q, -at, axis=0)
+            mv += _cut_loop(loop, cs, z)
+            z_prev = z
+        mv.append(Move("rapid", z=cs.home_z))
+    return mv
+
+
+def sheet_program(sheet, post: Post, cs: CamSettings, name: str = "sheet"):
+    """Готовый текст управляющей программы для одного листа и предупреждения."""
+    loops, warn = sheet_toolpaths(sheet, cs)
+    if cs.arcs and not post.has_arcs:
+        cs = replace(cs, arcs=False)                     # пост без G2/G3 — контур отрезками
+    tool = ToolInfo(number=cs.tool_number, desc=f"{cs.tool_desc} D{cs.tool_diameter:g}", rpm=cs.rpm, home_z=cs.home_z)
+    text = post.generate([(tool, contour_moves(loops, cs))], name,
+                         (getattr(sheet, "width", 0), getattr(sheet, "height", 0), cs.thickness))
+    return text, warn

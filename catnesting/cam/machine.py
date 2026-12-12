@@ -1,0 +1,109 @@
+"""Станок: ориентация стола, начало координат, привязка Z, пост-процессор. Хранится как пресет (JSON) — настроил один раз."""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field, fields
+
+ORIGINS = {"bl": "Левый нижний угол", "br": "Правый нижний угол", "tl": "Левый верхний угол",
+           "tr": "Правый верхний угол", "c": "Центр стола"}
+Z_REFS = {"material": "От поверхности материала", "table": "От стола"}
+ORIENT = {"h": "Горизонтальная (длинная сторона по X)", "v": "Вертикальная (длинная сторона по Y)"}
+
+
+@dataclass
+class Machine:
+    name: str = "Новый станок"
+    orientation: str = "h"        # h | v
+    origin: str = "bl"            # bl | br | tl | tr | c
+    z_ref: str = "material"       # material | table
+    table_x: float = 2800.0       # размер рабочего поля по X, мм
+    table_y: float = 2100.0       # по Y, мм
+    post: str = ""                # имя файла пост-процессора (.con); пусто — спросить при экспорте
+    home_z: float = 50.0
+    clearance: float = 5.0
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @staticmethod
+    def from_dict(d: dict) -> "Machine":
+        names = {f.name for f in fields(Machine)}
+        m = Machine(**{k: v for k, v in d.items() if k in names})
+        if m.orientation not in ORIENT:
+            m.orientation = "h"
+        if m.origin not in ORIGINS:
+            m.origin = "bl"
+        if m.z_ref not in Z_REFS:
+            m.z_ref = "material"
+        return m
+
+    def to_machine_xy(self, x: float, y: float, sheet_w: float, sheet_h: float) -> tuple[float, float]:
+        """Координаты точки листа (начало слева-внизу, X вдоль длины листа) → координаты станка с учётом ориентации стола и начала отсчёта.
+        Лист кладётся по горизонтальному столу длинной стороной вдоль X; при вертикальной ориентации оси меняются местами
+        (поворот на 90° против часовой, как лист лежит на столе Filato)."""
+        if self.orientation == "v":
+            x, y, sheet_w, sheet_h = sheet_h - y, x, sheet_h, sheet_w
+        if self.origin in ("br", "tr"):
+            x = sheet_w - x
+        if self.origin in ("tl", "tr"):
+            y = sheet_h - y
+        if self.origin == "c":
+            x, y = x - sheet_w / 2, y - sheet_h / 2
+        return x, y
+
+
+def presets_dir() -> str:
+    d = os.path.join(os.path.expanduser("~"), "Documents", "CatNesting", "machines")
+    return d
+
+
+def default_machines() -> list[Machine]:
+    return [Machine("KDT 2710", "h", "bl", "material", 2700, 2100),
+            Machine("Filato Optima", "v", "bl", "material", 2100, 2800)]
+
+
+def save_machine(m: Machine, folder: str | None = None) -> str:
+    folder = folder or presets_dir()
+    os.makedirs(folder, exist_ok=True)
+    safe = "".join(c if c.isalnum() or c in " ._-" else "_" for c in m.name).strip() or "machine"
+    path = os.path.join(folder, safe + ".json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(m.to_dict(), f, ensure_ascii=False, indent=2)
+    return path
+
+
+def delete_machine(name: str, folder: str | None = None) -> bool:
+    for p, m in _scan(folder or presets_dir()):
+        if m.name == name:
+            os.remove(p)
+            return True
+    return False
+
+
+def _scan(folder: str):
+    if not os.path.isdir(folder):
+        return
+    for fn in sorted(os.listdir(folder)):
+        if fn.lower().endswith(".json"):
+            p = os.path.join(folder, fn)
+            try:
+                with open(p, encoding="utf-8") as f:
+                    yield p, Machine.from_dict(json.load(f))
+            except Exception:  # noqa: BLE001
+                continue
+
+
+def load_machines(folder: str | None = None) -> list[Machine]:
+    """Сохранённые пользователем станки; если папка пуста — два стартовых пресета (создаются на диске)."""
+    folder = folder or presets_dir()
+    out = [m for _, m in _scan(folder)]
+    if not out:
+        out = default_machines()
+        for m in out:
+            try:
+                save_machine(m, folder)
+            except OSError:
+                pass
+    return out
