@@ -611,9 +611,33 @@ def nest(entries: list[PartGroup], settings: SheetSettings, progress=None, cance
             results.append(res)
             if progress:
                 progress((v + 1) / nv, f"Вариант {v + 1} из {nv} готов")
+    if getattr(settings, "bbox_check", True) and not fixed and not locked:
+        cand = _bbox_candidate(groups, settings, cancel)
+        if cand is not None:
+            results.append(cand)
     results.sort(key=lambda r: (sum(n for _, n, _ in r.unplaced), r.stats["sheets"],
                                 r.sheets[-1].extent_area if r.sheets else 0.0))
     return results
+
+
+def _bbox_candidate(groups, settings: SheetSettings, cancel=None):
+    """Для фрезеровки: тот же раскрой габаритными рамками (прямоугольная укладка, как под пилу), зазор = зазору/фрезе.
+    Для деталей простой формы, особенно одинаковых, такая укладка часто плотнее и проще, чем по контуру."""
+    try:
+        from .saw import saw_nest
+        s2 = dataclasses_replace(settings, cut_mode="saw", saw_kerf=settings.eff_gap, saw_depth=1, workers=1, bbox_tilt=False)
+        r = saw_nest(groups, s2, None, cancel)[0]
+    except InterruptedError:
+        raise
+    except Exception:  # noqa: BLE001
+        return None
+    r.mode = "mill"
+    r.settings = settings
+    for sh in r.sheets:
+        sh.cuts = []
+    r.strategy = "габаритная рамка (прямоугольная укладка)"
+    r.stats = compute_stats(r.sheets, settings, r.requested)
+    return r
 
 
 def nest_kits(entries, settings: SheetSettings, kits: int = 0, progress=None, cancel=None,

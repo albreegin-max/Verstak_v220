@@ -48,3 +48,15 @@ def test_saw_roundtrip(tmp_path):
     save_project(p, pr, s, None)
     back = load_project(p)["project"]
     assert (back.cut_mode, back.saw_kerf, back.saw_depth) == ("saw", 3.5, 4)
+
+
+def test_mill_bbox_candidate():
+    pr, gs = _groups(qty=6)
+    s = SheetSettings(width=2000, height=1200, margin=10, gap=6, variants=1, bbox_check=True)
+    rs = nest(gs, s)
+    box = [r for r in rs if r.strategy.startswith("габаритная")]
+    assert box and box[0].mode == "mill" and not box[0].unplaced
+    assert all(not sh.cuts for sh in box[0].sheets)
+    assert verify_result(box[0])["ok"]
+    assert not [r for r in nest(gs, SheetSettings(width=2000, height=1200, margin=10, gap=6, variants=1, bbox_check=False))
+                if r.strategy.startswith("габаритная")]

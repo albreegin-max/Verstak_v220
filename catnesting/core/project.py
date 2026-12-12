@@ -28,6 +28,8 @@ class SheetSettings:
     cut_mode: str = "mill"       # mill — фрезерование (по контуру), saw — распил на панельной пиле (гильотина)
     saw_kerf: float = 4.0        # ширина диска пилы (рез), мм
     saw_depth: int = 3           # глубина оптимизации распила 1..5
+    bbox_tilt: bool = True       # рамка на оптимальном развороте косой детали (в распиле — да; во фрезеровке — только при свободном вращении)
+    bbox_check: bool = True      # фрезеровка: сравнивать с укладкой габаритными рамками
 
     @property
     def eff_gap(self) -> float:
@@ -88,6 +90,7 @@ class Project:
         self.cut_mode = "mill"        # режим раскроя проекта: mill | saw
         self.saw_kerf = 4.0
         self.saw_depth = 3
+        self.bbox_check = True
         self.parts_share = 0          # % листа, резервируемый для отдельных деталей при автоподборе комплектов
         self.blocks: dict = {}        # имя блока -> {"kits": число комплектов, "auto": подбирать число комплектов}
 

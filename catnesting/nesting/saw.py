@@ -68,7 +68,7 @@ class _Piece:
         base = 90.0 if (grain_locked and s.texture_vertical) else 0.0
         a0 = base
         mode = 3 if s.free_rotation else g.rotation
-        if not grain_locked and mode >= 1:
+        if not grain_locked and mode >= 1 and (getattr(s, "bbox_tilt", True) or mode >= 3):
             ang, w, h = min_area_rect_angle(poly)
             w0, h0 = _bbox_wh(poly, 0.0)
             if w * h < 0.995 * w0 * h0:               # криволинейная/косая деталь: рамка на оптимальном развороте

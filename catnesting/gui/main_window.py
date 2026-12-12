@@ -301,6 +301,10 @@ class MainWindow(QMainWindow):
                                                "Чертежи и карты: габариты, спецификации, карты сверловки, печать.\n"
                                                "Раздел в разработке — пока здесь пусто."))
         self.stack.addWidget(split)
+        from .cam_tab import CamTab
+        self.cam_tab = CamTab(self._cam_context)
+        self.cam_tab.machines_requested.connect(self.open_machines)
+        self.stack.addWidget(self.cam_tab)
         self.stack.setCurrentIndex(2)
         self.setCentralWidget(self.stack)
         # Принимает файлы всё окно; дочерние виджеты пропускают их наверх
@@ -435,6 +439,7 @@ class MainWindow(QMainWindow):
         self.sp_w.setValue(m.width)
         self.sp_h.setValue(m.height)
         self.sp_count.setValue(m.count)
+        self.sp_thick.setValue(m.thickness)
         self.sp_margin.setValue(m.margin)
         self.sp_gap.setValue(m.gap)
         self.sp_tool.setValue(m.tool_diameter)
@@ -451,6 +456,7 @@ class MainWindow(QMainWindow):
         m.width, m.height = self.sp_w.value(), self.sp_h.value()
         m.count, m.margin, m.gap = self.sp_count.value(), self.sp_margin.value(), self.sp_gap.value()
         m.tool_diameter = self.sp_tool.value()
+        m.thickness = self.sp_thick.value()
         m.texture_vertical = self.cb_tex.currentIndex() == 1
         self._save_library()
 
@@ -589,10 +595,10 @@ class MainWindow(QMainWindow):
         self.maintabs.setExpanding(False)
         self.maintabs.setDrawBase(False)
         self.maintabs.setFocusPolicy(Qt.NoFocus)
-        for name in ("Конструктор", "Чертежи", "Раскладка"):
+        for name in ("Конструктор", "Чертежи", "Раскладка", "ЧПУ"):
             self.maintabs.addTab(name)
         self.maintabs.setCurrentIndex(2)
-        self.maintabs.currentChanged.connect(lambda i: self.stack.setCurrentIndex(i))
+        self.maintabs.currentChanged.connect(self._on_maintab)
         mrow0 = QWidget()
         ml0 = QHBoxLayout(mrow0)
         ml0.setContentsMargins(10, 4, 10, 0)
@@ -1174,6 +1180,10 @@ class MainWindow(QMainWindow):
         self.act_cancel.setEnabled(False)
         self.act_cancel.triggered.connect(self.cancel_nesting)
         add(self.act_cancel, True)
+        self.act_gocnc = QAction("▶ Программа ЧПУ", self)
+        self.act_gocnc.setToolTip("Перейти на вкладку ЧПУ: станок, фрезы, траектории")
+        self.act_gocnc.triggered.connect(self.go_cnc)
+        add(self.act_gocnc, True)
         head("СОХРАНИТЬ")
         self.act_dxf = QAction("Сохранить DXF", self)
         self.act_dxf.setEnabled(False)
@@ -1185,7 +1195,7 @@ class MainWindow(QMainWindow):
         self.act_svg.setToolTip("Сохранить текущий вариант раскладки в SVG (1:1, мм)")
         self.act_svg.triggered.connect(lambda: self._export("svg"))
         add(self.act_svg)
-        self.act_cnc = QAction("Программа ЧПУ", self)
+        self.act_cnc = QAction("Быстрый G-код", self)
         self.act_cnc.setEnabled(False)
         self.act_cnc.setToolTip("Управляющая программа для станка (G-код) по листам раскроя: пост-процессор ArtCAM .con")
         self.act_cnc.triggered.connect(self._export_cnc)
@@ -1238,6 +1248,7 @@ class MainWindow(QMainWindow):
         self.act_tone.triggered.connect(self.toggle_tone)
         add(self.act_tone)
         self._side_btns[self.act_run].setObjectName("PrimaryTool")
+        self._side_btns[self.act_gocnc].setObjectName("DangerTool")
         tb.addWidget(side)
     def _build_left(self) -> QWidget:
         w = QWidget()
@@ -1462,6 +1473,10 @@ class MainWindow(QMainWindow):
         self.sp_gap.setToolTip("Минимальное расстояние между контурами деталей. Меньше 1 мм программа не использует")
         self.sp_tool = _dspin(0, 100, 0)
         self.sp_tool.setToolTip("Если задан, зазор между деталями будет не меньше диаметра фрезы")
+        self.sp_thick = _dspin(0, 100, 0, 1, 1.0)
+        self.sp_thick.setSpecialValueText("по названию")
+        self.sp_thick.setToolTip("Толщина плиты, мм. Нужна для программы ЧПУ (глубина реза) и подбора материала по слою БАЗИС (FK_16).\n"
+                                 "«По названию» — число в конце названия материала («ЛДСП Белый 16» → 16).")
         self.cb_curmat = QComboBox()
         self.cb_curmat.setMinimumContentsLength(12)
         self.cb_curmat.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -1481,12 +1496,13 @@ class MainWindow(QMainWindow):
         self.cb_tex.addItems(["Вдоль длины", "Вдоль ширины"])
         self.cb_tex.setToolTip("Куда направлены волокна на листе. Волокна детали идут вдоль её нарисованной оси X\n"
                                "(как в БАЗИС-Мебельщик), поэтому при «Вертикально» такие детали укладываются повёрнутыми на 90°.")
+        form.addRow("Толщина плиты", self.sp_thick)
         form.addRow("Текстура листа", self.cb_tex)
         form.addRow("Лимит листов", self.sp_count)
         form.addRow("Отступ от края", self.sp_margin)
         form.addRow("Зазор между деталями", self.sp_gap)
         form.addRow("Диаметр фрезы", self.sp_tool)
-        for sw in (self.sp_w, self.sp_h, self.sp_margin, self.sp_gap, self.sp_tool, self.sp_count):
+        for sw in (self.sp_w, self.sp_h, self.sp_thick, self.sp_margin, self.sp_gap, self.sp_tool, self.sp_count):
             sw.valueChanged.connect(self._panel_changed)
         self.cb_tex.currentIndexChanged.connect(self._panel_changed)
         self._form_sheet = form
@@ -1503,6 +1519,12 @@ class MainWindow(QMainWindow):
         self.cb_depth.setCurrentIndex(2)
         self.cb_depth.setToolTip("Насколько долго подбирать раскрой. Больше — плотнее карта, но дольше расчёт.\n"
                                  "Поиск прекращается раньше, если достигнут теоретический минимум листов.")
+        self.chk_bbox = QCheckBox("Сравнивать с габаритной рамкой")
+        self.chk_bbox.setChecked(True)
+        self.chk_bbox.setToolTip("Кроме раскладки по контуру, считается прямоугольная укладка деталей габаритными рамками (как под пилу).\n"
+                                 "Для деталей простой формы она часто плотнее; в списке вариантов её можно выбрать.")
+        self.chk_bbox.toggled.connect(self._on_saw_changed)
+        form.addRow(self.chk_bbox)
         form.addRow("Ширина реза (диск)", self.sp_kerf)
         form.addRow("Глубина оптимизации", self.cb_depth)
         self.sp_kerf.valueChanged.connect(self._on_saw_changed)
@@ -1575,7 +1597,7 @@ class MainWindow(QMainWindow):
         for cb in (self.cb_tex, self.cb_acc, self.cb_curmat):
             cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
             cb.setMinimumContentsLength(9)
-        for sp in (self.sp_w, self.sp_h, self.sp_count, self.sp_margin, self.sp_gap, self.sp_tool, self.sp_simp, self.sp_var,
+        for sp in (self.sp_w, self.sp_h, self.sp_thick, self.sp_count, self.sp_margin, self.sp_gap, self.sp_tool, self.sp_simp, self.sp_var,
                    self.sp_workers, self.join_tol, self.flat_tol):
             sp.setMinimumWidth(60)
         self.sp_kerf.setMinimumWidth(60)
@@ -2418,6 +2440,7 @@ class MainWindow(QMainWindow):
             lab.setText("Обрезка кромок" if saw else "Отступ от края")
         set_row_visible(self._form_algo, self.sp_kerf, saw)
         set_row_visible(self._form_algo, self.cb_depth, saw)
+        self.chk_bbox.setVisible(not saw)
         for w in (self.chk_free, self.cb_acc, self.sp_var, self.sp_workers, self.sp_simp):
             if w is self.sp_simp:
                 continue
@@ -2443,9 +2466,13 @@ class MainWindow(QMainWindow):
     def _on_saw_changed(self, *_):
         self.project.saw_kerf = self.sp_kerf.value()
         self.project.saw_depth = int(self.cb_depth.currentData() or 3)
+        self.project.bbox_check = self.chk_bbox.isChecked()
 
     def _sync_mode_from_project(self):
         pr = self.project
+        self.chk_bbox.blockSignals(True)
+        self.chk_bbox.setChecked(pr.bbox_check)
+        self.chk_bbox.blockSignals(False)
         self.sp_kerf.blockSignals(True)
         self.sp_kerf.setValue(pr.saw_kerf)
         self.sp_kerf.blockSignals(False)
@@ -2454,6 +2481,20 @@ class MainWindow(QMainWindow):
         self.cb_depth.setCurrentIndex(i if i >= 0 else 2)
         self.cb_depth.blockSignals(False)
         self._apply_mode_ui()
+
+    def _on_maintab(self, i: int):
+        self.stack.setCurrentIndex(i)
+        if i == 3:
+            self.cam_tab.refresh()
+
+    def _cam_context(self) -> dict:
+        cm = getattr(self, "cur_mat", "")
+        m = self.library.find(cm) if hasattr(self, "library") and cm else None
+        return {"material": cm if m else "—", "thickness": (m.eff_thickness if m else 0.0),
+                "diameter": (m.tool_diameter if m else 0.0)}
+
+    def go_cnc(self):
+        self.maintabs.setCurrentIndex(3)
 
     def open_machines(self):
         from .machine_dialog import MachineDialog
@@ -2822,7 +2863,7 @@ class MainWindow(QMainWindow):
             variants=self.sp_var.value(), workers=self.sp_workers.value(),
             texture_vertical=self.cb_tex.currentIndex() == 1, kit_mode=False, kits=0,
             cut_mode=self.project.cut_mode, saw_kerf=self.sp_kerf.value(),
-            saw_depth=int(self.cb_depth.currentData() or 3))
+            saw_depth=int(self.cb_depth.currentData() or 3), bbox_check=self.chk_bbox.isChecked())
 
     def _set_busy(self, busy: bool):
         self._busy = busy

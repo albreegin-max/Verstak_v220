@@ -43,6 +43,10 @@ QToolBar#SideBar QToolButton:hover { background: @card2; }
 QToolBar#SideBar QToolButton:pressed { background: @press; }
 QToolBar#SideBar QToolButton:checked { background: @accent; color: @onacc; }
 QToolBar#SideBar QToolButton:disabled { background: transparent; color: @sub; }
+QToolBar#SideBar QToolButton#DangerTool { background: #c0392b; color: #ffffff; }
+QToolBar#SideBar QToolButton#DangerTool:hover { background: #d9503f; }
+QPushButton#DangerBtn { background: #c0392b; color: #ffffff; font-weight: 700; border: none; border-radius: 8px; }
+QPushButton#DangerBtn:hover { background: #d9503f; }
 QToolBar#SideBar QToolButton#PrimaryTool { background: @accent; color: @onacc; }
 QToolBar#SideBar QToolButton#PrimaryTool:hover { background: @accent2; }
 QToolBar#SideBar QToolButton#PrimaryTool:disabled { background: @card; color: @sub; }
