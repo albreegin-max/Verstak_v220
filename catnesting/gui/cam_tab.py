@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
+import numpy as np
+
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-                               QRadioButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
+                               QRadioButton, QScrollArea, QHeaderView, QSpinBox, QTabBar, QVBoxLayout, QWidget)
 
 from ..cam.machine import ORIENT, ORIGINS, Z_REFS, load_machines
 from ..cam.tools import KINDS, MAT_GROUPS, PLUNGE, READY_KINDS, Tool, load_groups, load_tools, save_groups, save_tools
-from ..cam.paths import OPS, PLUNGE_NAME, PLUNGE_SYMBOL, SIDES, CamPath, default_path, extract_loops, path_warnings, paths_program, sheet_signature
+from ..cam.paths import ORDERS, detach_part, OPS, order_loops, PLUNGE_NAME, PLUNGE_SYMBOL, SIDES, CamPath, default_path, extract_loops, path_warnings, paths_program, sheet_signature
 from .path_view import PathView
 from .widgets import Section
 
@@ -323,6 +325,84 @@ class PathDialog(QDialog):
         p.plunge_feed = self.pfeed.value() * 1000.0
 
 
+class OpPreview(QWidget):
+    """Живая картинка-подсказка: кусочек обработки (деталь, траектория, скобки направления, движущаяся фреза)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from PySide6.QtCore import QTimer
+        from ..cam import preview as pv
+        self._pv = pv
+        self.setFixedSize(pv.W, pv.H)
+        self.sc = pv.scene("cut", "out")
+        self.t = 0.0
+        self.timer = QTimer(self)
+        self.timer.setInterval(40)
+        self.timer.timeout.connect(self._tick)
+
+    def set_scene(self, op: str, side: str = "out"):
+        self.sc = self._pv.scene(op, side)
+        self.update()
+
+    def showEvent(self, e):
+        self.timer.start()
+        super().showEvent(e)
+
+    def hideEvent(self, e):
+        self.timer.stop()
+        super().hideEvent(e)
+
+    def _tick(self):
+        self.t = (self.t + 0.004) % 1.0
+        self.update()
+
+    def paintEvent(self, e):
+        pv, sc = self._pv, self.sc
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        box = QPainterPath()
+        box.addRect(0, 0, pv.W, pv.H)
+        region = QPainterPath()
+        region.setFillRule(Qt.OddEvenFill)
+        if sc["rect"]:
+            cx, cy, hw, hh = sc["rect"]
+            region.addRect(cx - hw, cy - hh, 2 * hw, 2 * hh)
+        else:
+            cx, cy, R = sc["circle"]
+            region.addEllipse(cx - R, cy - R, 2 * R, 2 * R)
+        kept = region if sc["kept_inside"] else box.subtracted(region)
+        waste = box.subtracted(region) if sc["kept_inside"] else region
+        p.fillPath(box, QColor(46, 50, 60))
+        p.fillPath(waste, QColor(206, 212, 222))
+        p.fillPath(kept, QColor(236, 231, 220))
+        p.fillPath(kept, QBrush(QColor(196, 120, 70, 150), Qt.BDiagPattern))
+        p.setPen(QPen(QColor(70, 76, 86), 1.2))
+        p.drawPath(region)
+        path = sc["path"]
+        poly = QPolygonF([QPointF(float(x), float(y)) for x, y in path])
+        if sc["closed"]:
+            poly.append(poly.first())
+        sw = QPen(QColor(95, 140, 170, 80), 2 * sc["r"])
+        sw.setJoinStyle(Qt.RoundJoin)
+        sw.setCapStyle(Qt.RoundCap)
+        p.setPen(sw)
+        p.drawPolyline(poly)
+        p.setPen(QPen(QColor(95, 140, 170), 1.4))
+        p.drawPolyline(poly)
+        p.setPen(QPen(QColor(28, 30, 36), 1.3))
+        for tri in pv.chevrons(path, closed=sc["closed"]):
+            p.drawPolyline(QPolygonF([QPointF(x, y) for x, y in tri]))
+        x, y, _ang = pv.point_at(path, self.t, sc["closed"])
+        p.setBrush(QBrush(QColor(120, 128, 140, 170)))
+        p.setPen(QPen(QColor(40, 44, 52), 1.5))
+        r = sc["r"]
+        p.drawEllipse(QPointF(x, y), r, r)
+        p.setPen(QPen(QColor(40, 44, 52), 1))
+        p.drawLine(QPointF(x - 3, y), QPointF(x + 3, y))
+        p.drawLine(QPointF(x, y - 3), QPointF(x, y + 3))
+        p.end()
+
+
 class MakeDialog(QDialog):
     """Окно «Создать траектории»: режим фрезерования (3 вида), сторона фрезы, глубина, направление."""
     CLIMB = {"tool": "Как в настройках фрезы", "conv": "Встречное", "climb": "Попутное"}
@@ -333,18 +413,27 @@ class MakeDialog(QDialog):
         self.setMinimumWidth(460)
         lay = QVBoxLayout(self)
         lay.addWidget(QLabel(f"Контуров: <b>{n}</b> · фреза: <b>{tool.title}</b>"))
-        lay.addWidget(QLabel("<b>Режим фрезерования</b>"))
+        lay.addWidget(QLabel("<b>Режим фрезерования</b> (наведите курсор — покажу пример)"))
+        top = QHBoxLayout()
+        col = QVBoxLayout()
         self.bg = QButtonGroup(self)
-        info = {"cut": "Вдоль вектора — резка/вырез по линии; сторона фрезы выбирается ниже",
-                "pocket": "Выборка — снять материал по всей площади контура концентрическими проходами",
-                "drill": "Сверление — отверстие: прямым врезанием, если Ø≈Ø фрезы, иначе фрезой по окружности"}
         self.rb = {}
-        for k in ("cut", "pocket", "drill"):
-            r = QRadioButton(info[k])
+        for k, t in (("cut", "Вдоль вектора"), ("pocket", "Выборка"), ("drill", "Сверление")):
+            r = QRadioButton(t)
             r.toggled.connect(self._op_changed)
+            r.installEventFilter(self)
             self.bg.addButton(r)
-            lay.addWidget(r)
+            col.addWidget(r)
             self.rb[k] = r
+        col.addStretch(1)
+        self.lb_hint = QLabel()
+        self.lb_hint.setWordWrap(True)
+        self.lb_hint.setMinimumWidth(190)
+        col.addWidget(self.lb_hint)
+        top.addLayout(col, 1)
+        self.preview = OpPreview()
+        top.addWidget(self.preview)
+        lay.addLayout(top)
         op = last.get("op") or default_op
         self.rb.get(op, self.rb["cut"]).setChecked(True)
         f = QFormLayout()
@@ -353,6 +442,8 @@ class MakeDialog(QDialog):
             self.side.addItem({"auto": "Авто (снаружи детали / внутри отверстия)", "out": "Снаружи вектора",
                                "in": "Внутри вектора", "on": "Вдоль вектора (центр фрезы по линии)"}.get(k, v), k)
         self.side.setCurrentIndex(max(0, self.side.findData(last.get("side", "auto"))))
+        self.side.currentIndexChanged.connect(lambda *_: self._op_changed())
+        self.side.installEventFilter(self)
         self.depth = _d(0, 200, last.get("depth", 0.0), 2, " мм", 0.5)
         self.depth.setToolTip("0 — насквозь, либо глубина из слоя")
         self.climb = QComboBox()
@@ -362,6 +453,14 @@ class MakeDialog(QDialog):
         f.addRow("Сторона фрезы", self.side)
         f.addRow("Глубина (0 — насквозь)", self.depth)
         f.addRow("Направление", self.climb)
+        self.order = QComboBox()
+        for k, v in ORDERS.items():
+            self.order.addItem(v, k)
+        self.order.setCurrentIndex(max(0, self.order.findData(last.get("order", "default"))))
+        self.order.setToolTip("Порядок реза выбранных контуров. Единица порядка — деталь: внутри детали сначала сверловка, выборка и отверстия, контур — последним.\n"
+                              "Габарит — меньшая из сторон рамки детали.")
+        self.order.setEnabled(n > 1)
+        f.addRow("Порядок реза", self.order)
         lay.addLayout(f)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
@@ -369,13 +468,33 @@ class MakeDialog(QDialog):
         lay.addWidget(bb)
         self._op_changed()
 
+    def _show(self, op: str):
+        sd = self.side.currentData() if hasattr(self, "side") else "auto"
+        self.preview.set_scene(op, "in" if sd == "in" else "on" if sd == "on" else "out")
+        self.lb_hint.setText(f"<b>{self.preview.sc['title']}</b><br>{self.preview.sc['text']}")
+
+    def _cur_op(self) -> str:
+        return next((k for k, r in self.rb.items() if r.isChecked()), "cut")
+
+    def eventFilter(self, obj, ev):
+        from PySide6.QtCore import QEvent
+        if ev.type() == QEvent.Enter:
+            k = next((k for k, r in self.rb.items() if r is obj), None)
+            if k is not None:
+                self._show(k)
+        elif ev.type() == QEvent.Leave:
+            self._show(self._cur_op())
+        return super().eventFilter(obj, ev)
+
     def _op_changed(self, *_):
         if hasattr(self, "side"):
             self.side.setEnabled(self.rb["cut"].isChecked())
+            self._show(self._cur_op())
 
     def values(self) -> dict:
         op = next((k for k, r in self.rb.items() if r.isChecked()), "cut")
-        return {"op": op, "side": self.side.currentData(), "depth": self.depth.value(), "climb": self.climb.currentData()}
+        return {"op": op, "side": self.side.currentData(), "depth": self.depth.value(), "climb": self.climb.currentData(),
+                "order": self.order.currentData()}
 
 
 class MachinePage(QWidget):
@@ -470,19 +589,43 @@ class MachinePage(QWidget):
         self.lst_layers.itemClicked.connect(self._layer_clicked)
         right.addWidget(self.lst_layers)
         self._chk_changed = False
-        right.addWidget(QLabel("<b>Траектории</b> (порядок реза: перетаскивайте)"))
-        self.paths = QListWidget()
-        self.paths.setDragDropMode(QAbstractItemView.InternalMove)
+        right.addWidget(QLabel("<b>Траектории</b> по фрезам (Ctrl/Shift — несколько; порядок — ▲ ▼)"))
+        from PySide6.QtWidgets import QTreeWidget
+        self.paths = QTreeWidget()
+        self.paths.setHeaderHidden(True)
+        self.paths.setColumnCount(2)
+        self.paths.header().setStretchLastSection(False)
+        self.paths.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.paths.header().setSectionResizeMode(1, QHeaderView.Fixed)
+        self.paths.setColumnWidth(1, 34)
+        self.paths.itemClicked.connect(self._path_clicked)
+        self.paths.itemSelectionChanged.connect(lambda: self.view.set_highlight(self._selected_ks()))
+        self.paths.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.paths.setIconSize(QSize(24, 24))
         self.paths.setMinimumWidth(260)
-        self.paths.model().rowsMoved.connect(self._order_changed)
-        self.paths.itemDoubleClicked.connect(lambda *_: self._edit_path())
+        self.paths.itemDoubleClicked.connect(lambda it, *_: it.parent() is not None and QTimer.singleShot(0, self._edit_path))
+        self.paths.itemExpanded.connect(lambda it: self._grp_open.__setitem__(it.data(0, Qt.UserRole + 1), True))
+        self.paths.itemCollapsed.connect(lambda it: self._grp_open.__setitem__(it.data(0, Qt.UserRole + 1), False))
+        self._grp_open: dict = {}
         right.addWidget(self.paths, 1)
         row = QHBoxLayout()
-        for text, fn in (("Изменить", self._edit_path), ("Удалить", self._del_path)):
+        for text, fn in (("Изменить", self._edit_path), ("Удалить", self._del_path), ("▲", lambda: self._move_paths(-1)),
+                         ("▼", lambda: self._move_paths(1))):
             b = QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)
         right.addLayout(row)
+        b_clear = QPushButton("Очистить список траекторий")
+        b_clear.clicked.connect(self._clear_paths)
+        right.addWidget(b_clear)
+        b_apart = QPushButton("✂  Вырезать отдельно")
+        b_apart.setToolTip("Выделите деталь на листе: появится отдельный лист этого станка с одной деталью у нуля стола и её траекториями.")
+        b_apart.clicked.connect(self._cut_apart)
+        right.addWidget(b_apart)
+        self.btn_unextra = QPushButton("Убрать отдельный лист")
+        self.btn_unextra.setEnabled(False)
+        self.btn_unextra.clicked.connect(self._remove_extra)
+        right.addWidget(self.btn_unextra)
         self.btn_save = QPushButton("Сохранить G-код…")
         self.btn_save.clicked.connect(self._save_program)
         right.addWidget(self.btn_save)
@@ -494,6 +637,8 @@ class MachinePage(QWidget):
         self.sheet_loops: dict[int, list] = {}
         self._sig = ""
         self._ctx: dict = {}
+        self.extra: dict = {}
+        self._extra_n = 0
         self.refresh()
 
     # ----- разделы
@@ -605,7 +750,7 @@ class MachinePage(QWidget):
         if m is None:
             return
         c = getattr(self, "_ctx", None) or {}
-        W, H = c.get("sheet_w") or 0, c.get("sheet_h") or 0
+        W, H = self._dims() if hasattr(self, "cb_sheet") and hasattr(self, "extra") else (c.get("sheet_w") or 0, c.get("sheet_h") or 0)
         txt = (f"{ORIENT[m.orientation]} · поле {m.table_x:g}×{m.table_y:g} мм<br>"
                f"Начало: {ORIGINS[m.origin]} · Z: {Z_REFS[m.z_ref]}<br><i>Вид повёрнут как у станка: X вправо, Y вверх.</i>")
         if W and H and not m.sheet_fits(W, H):
@@ -713,15 +858,11 @@ class MachinePage(QWidget):
             if self._sig and any(self.sheet_paths.values()):
                 self.lb_sel.setText("Раскладка изменилась — траектории сброшены.")
             self._sig = sig
-            self.sheet_paths = {}
-            self.sheet_loops = {i: extract_loops(x, i) for i, x in enumerate(sheets)}
-            cur = self.cb_sheet.currentIndex()
-            self.cb_sheet.blockSignals(True)
-            self.cb_sheet.clear()
-            for i in range(len(sheets)):
-                self.cb_sheet.addItem(f"Лист {i + 1}", i)
-            self.cb_sheet.setCurrentIndex(min(max(cur, 0), max(0, len(sheets) - 1)))
-            self.cb_sheet.blockSignals(False)
+            keep_p = {k: v for k, v in self.sheet_paths.items() if k >= 1000}          # отдельные листы от раскладки не зависят
+            keep_l = {k: v for k, v in self.sheet_loops.items() if k >= 1000}
+            self.sheet_paths = keep_p
+            self.sheet_loops = {**{i: extract_loops(x, i) for i, x in enumerate(sheets)}, **keep_l}
+            self._rebuild_sheet_combo(n_real=len(sheets))
             self._sheet_changed()
         elif not sheets:
             self.view.set_data(c.get("sheet_w") or 2800, c.get("sheet_h") or 2070, [], [], machine=self._cur_machine())
@@ -769,13 +910,77 @@ class MachinePage(QWidget):
         return ms[i] if 0 <= i < len(ms) else None
 
     def _cur_sheet(self) -> int:
-        return max(0, self.cb_sheet.currentIndex())
+        d = self.cb_sheet.currentData()
+        return int(d) if d is not None else 0
+
+    def _dims(self, i: int | None = None):
+        """Размер листа (W, H): у отдельного листа — по детали, иначе из раскладки."""
+        i = self._cur_sheet() if i is None else i
+        if i in self.extra:
+            return self.extra[i]["w"], self.extra[i]["h"]
+        c = getattr(self, "_ctx", None) or {}
+        return c.get("sheet_w") or 2800, c.get("sheet_h") or 2070
+
+    def _rebuild_sheet_combo(self, select=None, n_real: int | None = None):
+        cur = self.cb_sheet.currentData() if select is None else select
+        n_real = n_real if n_real is not None else len(self._ctx.get("sheets") or [])
+        self.cb_sheet.blockSignals(True)
+        self.cb_sheet.clear()
+        for i in range(n_real):
+            self.cb_sheet.addItem(f"Лист {i + 1}", i)
+        for key, e in sorted(self.extra.items()):
+            self.cb_sheet.addItem(e["name"], key)
+        j = self.cb_sheet.findData(cur) if cur is not None else -1
+        self.cb_sheet.setCurrentIndex(j if j >= 0 else 0)
+        self.cb_sheet.blockSignals(False)
+        self.btn_unextra.setEnabled(self._cur_sheet() in self.extra)
+
+    def _cut_apart(self):
+        """Вырезать деталь отдельно: новый лист этого станка с одной деталью у нуля и её траекториями."""
+        i = self._cur_sheet()
+        loops = {l.id: l for l in self.sheet_loops.get(i, [])}
+        ids = self.view.selected_ids()
+        parts = sorted({loops[k].part for k in ids if k in loops and loops[k].part >= 0})
+        if not parts:
+            QMessageBox.information(self, "Вырезать отдельно", "Выделите деталь на листе (клик по контуру; удобно режим «Выбор: вся деталь»).")
+            return
+        if len(parts) > 6 and QMessageBox.question(self, "Вырезать отдельно", f"Создать {len(parts)} отдельных листов?") != QMessageBox.Yes:
+            return
+        margin = 10.0                                   # отступ детали от нуля стола, мм (поле для выхода фрезы)
+        src_paths = self.sheet_paths.get(i, [])
+        key = None
+        moved = 0
+        for part in parts:
+            key = 1000 + self._extra_n
+            self._extra_n += 1
+            nl, np_, w, h, nm = detach_part(self.sheet_loops.get(i, []), src_paths, part, key, margin)
+            self.extra[key] = {"name": f"Отдельно: {nm} ({self._extra_n})", "w": w, "h": h}
+            self.sheet_loops[key] = nl
+            self.sheet_paths[key] = np_
+            moved += len(np_)
+        self._rebuild_sheet_combo(select=key)
+        self._sheet_changed()
+        self.lb_sel.setText(f"Создан отдельный лист: деталей {len(parts)}, траекторий перенесено {moved}. " +
+                            ("Нажмите «Сохранить G-код…»." if moved else "У детали не было траекторий — создайте их на этом листе."))
+
+    def _remove_extra(self):
+        i = self._cur_sheet()
+        if i not in self.extra:
+            return
+        if QMessageBox.question(self, "Отдельный лист", f"Убрать «{self.extra[i]['name']}» вместе с траекториями?") != QMessageBox.Yes:
+            return
+        self.extra.pop(i, None)
+        self.sheet_loops.pop(i, None)
+        self.sheet_paths.pop(i, None)
+        self._rebuild_sheet_combo(select=0)
+        self._sheet_changed()
 
     def _sheet_changed(self, *_):
         i = self._cur_sheet()
-        c = self._ctx
-        self.view.set_data(c.get("sheet_w") or 2800, c.get("sheet_h") or 2070, self.sheet_loops.get(i, []),
+        self.view.set_data(*self._dims(i), self.sheet_loops.get(i, []),
                            self.sheet_paths.get(i, []), machine=self._cur_machine())
+        self.btn_unextra.setEnabled(i in self.extra)
+        self._machine_changed()
         self._fill_layers()
         self._fill_paths()
 
@@ -784,33 +989,140 @@ class MachinePage(QWidget):
 
     def _selection(self, ids: list):
         n_out = sum(1 for i in ids if self.view.loops[i].kind == "outer")
+        self._sync_tree_to_loops(ids)
         self.lb_sel.setText(f"Выбрано контуров: {len(ids)} (внешних {n_out}, прочих {len(ids) - n_out}). "
                             "Выберите фрезу в списке и нажмите «Создать траектории».")
 
-    def _fill_paths(self):
+    OPNAME = {"cut": "Рез", "pocket": "Выборка", "drill": "Сверление"}
+
+    @classmethod
+    def path_label(cls, k: int, p) -> str:
+        """«12. Рез · снаружи», «7. Сверление Ø5 гл.6», «3. Выборка гл.8»."""
+        t = cls.OPNAME.get(p.op, p.op)
+        if p.op == "cut":
+            t += " · " + {"out": "снаружи", "in": "внутри", "on": "по линии"}.get(p.real_side, "")
+        elif p.op == "drill":
+            t += f" Ø{p.loop.size:g}"
+        if p.depth_value > 0:
+            t += f" гл.{p.depth_value:g}"
+        return f"{k + 1}. {t} {PLUNGE_SYMBOL.get(p.plunge, '')}"
+
+    def _sync_tree_to_loops(self, ids: list):
+        """Контуры, выбранные на листе → подсветить их траектории в списке (и на листе)."""
+        lst = self.sheet_paths.get(self._cur_sheet(), [])
+        idset = set(ids)
+        ks = [k for k, p in enumerate(lst) if p.loop.id in idset]
+        if not ks:
+            return
+        want = set(ks)
+        first = None
+        self.paths.blockSignals(True)
+        self.paths.clearSelection()
+        for g in range(self.paths.topLevelItemCount()):
+            grp = self.paths.topLevelItem(g)
+            for j in range(grp.childCount()):
+                ch = grp.child(j)
+                if int(ch.data(0, Qt.UserRole)) in want:
+                    ch.setSelected(True)
+                    grp.setExpanded(True)
+                    first = first or ch
+        self.paths.blockSignals(False)
+        if first is not None:
+            self.paths.scrollToItem(first)
+        self.view.set_highlight(ks, scroll=False)
+
+    def _fill_paths(self, select: list | None = None):
+        from PySide6.QtWidgets import QTreeWidgetItem
+        lst = self.sheet_paths.get(self._cur_sheet(), [])
+        keep = set(select) if select is not None else set(self._selected_ks())
         self.paths.blockSignals(True)
         self.paths.clear()
-        for k, p in enumerate(self.sheet_paths.get(self._cur_sheet(), [])):
-            self.paths.addItem(f"{k + 1}. {p.name}  {PLUNGE_SYMBOL.get(p.plunge, '')}  Ø{p.tool.diameter:g} №{p.tool.number}")
-            self.paths.item(k).setData(Qt.UserRole, k)
-            self.paths.item(k).setIcon(kind_icon(p.tool.kind, 24))
+        groups: dict = {}
+        for k, p in enumerate(lst):
+            key = f"{p.tool.number}|{p.tool.name}|{p.tool.diameter:g}"
+            g = groups.get(key)
+            if g is None:
+                g = QTreeWidgetItem([f"№{p.tool.number} {p.tool.name} Ø{p.tool.diameter:g}"])
+                g.setData(0, Qt.UserRole + 1, key)
+                g.setIcon(0, kind_icon(p.tool.kind, 24))
+                self.paths.addTopLevelItem(g)
+                groups[key] = g
+            it = QTreeWidgetItem([self.path_label(k, p), ""])
+            it.setData(0, Qt.UserRole, k)
+            self._style_state(it, p.enabled)
+            g.addChild(it)
+            if k in keep:
+                it.setSelected(True)
+        for key, g in groups.items():
+            g.setText(0, g.text(0) + f"  · {g.childCount()} шт")
+            self._style_state(g, any(lst[int(g.child(j).data(0, Qt.UserRole))].enabled for j in range(g.childCount())))
+            g.setExpanded(self._grp_open.get(key, True))
         self.paths.blockSignals(False)
+        self.view.set_highlight(sorted(keep), scroll=False)
 
-    def _refresh_view(self):
+    @staticmethod
+    def _style_state(it, on: bool):
+        """Правая колонка: ● включена (зелёная), ○ выключена (серая); клик переключает."""
+        it.setText(1, "●" if on else "○")
+        it.setForeground(1, QBrush(QColor(139, 224, 74) if on else QColor(120, 126, 138)))
+        it.setTextAlignment(1, Qt.AlignCenter)
+        it.setToolTip(1, "Включена — клик отключит" if on else "Выключена — клик включит")
+        f = it.font(0)
+        f.setStrikeOut(not on)
+        it.setFont(0, f)
+
+    def _path_clicked(self, it, col: int):
+        if col != 1:
+            return
+        lst = self.sheet_paths.get(self._cur_sheet(), [])
+        if it.parent() is None:                                 # группа: переключает все свои траектории
+            ks = [int(it.child(j).data(0, Qt.UserRole)) for j in range(it.childCount())]
+            on = not any(lst[k].enabled for k in ks)
+        else:
+            ks = [int(it.data(0, Qt.UserRole))]
+            on = not lst[ks[0]].enabled
+        for k in ks:
+            lst[k].enabled = on
+        QTimer.singleShot(0, lambda: self._refresh_view(select=self._selected_ks()))
+
+    def _selected_ks(self) -> list:
+        ks = set()
+        for it in self.paths.selectedItems():
+            if it.parent() is None:
+                ks.update(int(it.child(j).data(0, Qt.UserRole)) for j in range(it.childCount()))
+            else:
+                ks.add(int(it.data(0, Qt.UserRole)))
+        return sorted(ks)
+
+    def _refresh_view(self, select: list | None = None):
         i = self._cur_sheet()
         sel = self.view.selected_ids()
-        self.view.set_data(self._ctx.get("sheet_w") or 2800, self._ctx.get("sheet_h") or 2070, self.sheet_loops.get(i, []),
+        self.view.set_data(*self._dims(i), self.sheet_loops.get(i, []),
                            self.sheet_paths.get(i, []), keep_view=True, machine=self._cur_machine())
         self.view.select_ids([x for x in sel])
-        self._fill_paths()
+        self._fill_paths(select)
 
-    def _order_changed(self, *_):
+    def _move_paths(self, delta: int):
+        lst = self.sheet_paths.get(self._cur_sheet(), [])
+        ks = self._selected_ks()
+        if not ks:
+            return
+        sel = set(ks)
+        order = ks if delta < 0 else ks[::-1]
+        for k in order:
+            j = k + delta
+            if 0 <= j < len(lst) and j not in sel:
+                lst[k], lst[j] = lst[j], lst[k]
+                sel.discard(k)
+                sel.add(j)
+        self._refresh_view(select=sorted(sel))
+
+    def _clear_paths(self):
         i = self._cur_sheet()
-        old = self.sheet_paths.get(i, [])
-        order = [int(self.paths.item(r).data(Qt.UserRole)) for r in range(self.paths.count())]
-        if sorted(order) == list(range(len(old))):
-            self.sheet_paths[i] = [old[k] for k in order]
-        self._refresh_view()
+        n = len(self.sheet_paths.get(i, []))
+        if n and QMessageBox.question(self, "Очистить список", f"Удалить все траектории листа ({n})?") == QMessageBox.Yes:
+            self.sheet_paths[i] = []
+            self._refresh_view()
 
     def _chosen_tool(self):
         it = self.lst_tools.currentItem()
@@ -853,7 +1165,12 @@ class MachinePage(QWidget):
         have = {p.loop.id for p in lst}
         made = skipped = 0
         loops = {l.id: l for l in self.sheet_loops.get(i, [])}
-        order = sorted(ids, key=lambda k: ({"drill": 0, "pocket": 1, "inner": 2}.get(loops[k].kind, 3), -loops[k].bbox[3], loops[k].bbox[0]))   # отверстия, затем контуры сверху вниз
+        m = self._cur_machine()
+        try:
+            o = m.table_geometry(*self._dims(i))[1] if m else (0.0, 0.0)
+        except Exception:
+            o = (0.0, 0.0)
+        order = [l.id for l in order_loops([loops[k] for k in ids], mk.get("order", "default"), o)]
         for k in order:
             if k in have:
                 continue
@@ -873,21 +1190,31 @@ class MachinePage(QWidget):
         self.lb_sel.setText(msg)
 
     def _edit_path(self):
-        r = self.paths.currentRow()
         lst = self.sheet_paths.get(self._cur_sheet(), [])
-        if not (0 <= r < len(lst)):
+        ks = [k for k in self._selected_ks() if 0 <= k < len(lst)]
+        if not ks:
             return
-        d = PathDialog(lst[r], self.tools, self)
-        if d.exec() == QDialog.Accepted:
-            d.apply()
-            self._refresh_view()
+        d = PathDialog(lst[ks[0]], self.tools, self)
+        if d.exec() != QDialog.Accepted:
+            return
+        d.apply()
+        src = lst[ks[0]]
+        for k in ks[1:]:                       # несколько траекторий: параметры первой переносятся на остальные (кроме названия и точки врезания)
+            p = lst[k]
+            for fld in ("tool", "op", "depth_value", "side", "climb", "plunge", "thickness", "depth_extra", "last_pass", "feed", "plunge_feed"):
+                setattr(p, fld, getattr(src, fld))
+        self._refresh_view(select=ks)
 
     def _del_path(self):
-        r = self.paths.currentRow()
         lst = self.sheet_paths.get(self._cur_sheet(), [])
-        if 0 <= r < len(lst):
-            del lst[r]
-            self._refresh_view()
+        ks = [k for k in self._selected_ks() if 0 <= k < len(lst)]
+        if not ks:
+            return
+        if len(ks) > 1 and QMessageBox.question(self, "Удалить", f"Удалить траекторий: {len(ks)}?") != QMessageBox.Yes:
+            return
+        for k in sorted(ks, reverse=True):
+            del lst[k]
+        self._refresh_view(select=[])
 
     def _start_mode(self, on: bool):
         self.view.set_mode("start" if on else "select")
@@ -928,12 +1255,12 @@ class MachinePage(QWidget):
             return
         post = Post.from_file(pick)
         c = self._ctx
-        text, warns = paths_program(lst, post, f"{c.get('material', 'sheet')} лист {i + 1}", c.get("sheet_w") or 0, c.get("sheet_h") or 0,
+        text, warns = paths_program(lst, post, f"{c.get('material', 'sheet')} {self.extra[i]['name'] if i in self.extra else f'лист {i + 1}'}", *self._dims(i),
                                     m, m.home_z if m else 50.0, m.clearance if m else 5.0)
         if not text:
             QMessageBox.warning(self, "Программа", "\n".join(warns) or "Пустая программа.")
             return
-        fn, _ = QFileDialog.getSaveFileName(self, "Сохранить программу", f"лист_{i + 1}.{post.extension}", f"*.{post.extension}")
+        fn, _ = QFileDialog.getSaveFileName(self, "Сохранить программу", (f"деталь_{i - 999}" if i in self.extra else f"лист_{i + 1}") + f".{post.extension}", f"*.{post.extension}")
         if not fn:
             return
         with open(fn, "w", encoding="ascii", newline="") as fh:
@@ -954,8 +1281,6 @@ class CamTab(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
-        self.tabs.setTabsClosable(True)
-        self.tabs.tabCloseRequested.connect(self._close_machine)
         self.btn_add = QPushButton("+")
         self.btn_add.setToolTip("Добавить станок")
         self.btn_add.setFixedWidth(34)
@@ -980,7 +1305,8 @@ class CamTab(QWidget):
             for m in ms:
                 pg = MachinePage(self.get_context, m.name)
                 pg.machines_requested.connect(self._machines_dialog)
-                self.tabs.addTab(pg, m.name)
+                k = self.tabs.addTab(pg, m.name)
+                self.tabs.tabBar().setTabButton(k, QTabBar.RightSide, self._close_button(m.name))
             self._names = names
             if cur in names:
                 self.tabs.setCurrentIndex(names.index(cur))
@@ -996,6 +1322,17 @@ class CamTab(QWidget):
             pg = self.tabs.widget(i)
             if pg is not None:
                 pg.refresh()
+
+    def _close_button(self, name: str) -> QWidget:
+        """Маленький тихий крестик в стиле интерфейса (вместо стандартной красной кнопки Qt)."""
+        b = QPushButton("×")
+        b.setFixedSize(18, 18)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setToolTip(f"Удалить станок «{name}»")
+        b.setStyleSheet("QPushButton{background:transparent;border:none;border-radius:9px;color:#8a93a3;font-size:15px;padding:0;}"
+                        "QPushButton:hover{background:rgba(139,224,74,0.25);color:#ffffff;}")
+        b.clicked.connect(lambda *_: self._close_machine(self._names.index(name)) if name in self._names else None)
+        return b
 
     def _machines_dialog(self):
         self.machines_requested.emit()          # окно «Станки…» открывается синхронно

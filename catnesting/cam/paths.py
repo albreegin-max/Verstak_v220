@@ -89,6 +89,152 @@ def extract_loops(sheet, sheet_index: int, flat_tol: float = 0.02) -> list[Loop]
     return out
 
 
+ORDERS = {"default": "Как есть: сначала отверстия, затем контуры сверху вниз",
+          "bt": "Снизу вверх", "tb": "Сверху вниз", "lr": "Слева направо", "rl": "Справа налево",
+          "opt": "Оптимально (короче холостой ход)", "small": "От малого к большему (по габариту)",
+          "large": "От большого к малому (по габариту)"}
+
+_KIND_RANK = {"drill": 0, "pocket": 1, "inner": 2, "outer": 3}      # внутри детали: сначала сверловка, выборка, отверстия, контур — последним
+
+
+def _bbox(loops):
+    xs = np.concatenate([l.pts[:, 0] for l in loops])
+    ys = np.concatenate([l.pts[:, 1] for l in loops])
+    return float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())
+
+
+def _lines(items, key_main, key_cross, tol):
+    """Строки/столбцы: элементы группируются по близости key_main (в пределах tol), внутри — по key_cross."""
+    items = sorted(items, key=key_main)
+    rows, cur, ref = [], [], None
+    for it in items:
+        v = key_main(it)
+        if ref is None or abs(v - ref) <= tol:
+            cur.append(it)
+            ref = v if ref is None else ref
+        else:
+            rows.append(cur)
+            cur, ref = [it], v
+    if cur:
+        rows.append(cur)
+    out = []
+    for r in rows:
+        out += sorted(r, key=key_cross)
+    return out
+
+
+def _nn_order(centers: np.ndarray, start) -> list:
+    """Жадный ближайший сосед от точки start + улучшение 2-opt (открытый маршрут)."""
+    n = len(centers)
+    if n <= 2:
+        return list(range(n))
+    left = set(range(n))
+    cur = np.asarray(start, float)
+    route = []
+    while left:
+        j = min(left, key=lambda i: float(np.hypot(*(centers[i] - cur))))
+        route.append(j)
+        left.discard(j)
+        cur = centers[j]
+    if n <= 400:
+        pts = np.vstack([np.asarray(start, float)[None, :], centers[route]])
+        d = lambda a, b: float(np.hypot(*(pts[a] - pts[b])))
+        improved, guard = True, 0
+        while improved and guard < 30:
+            improved = False
+            guard += 1
+            for i in range(0, n - 1):
+                for k in range(i + 1, n):
+                    a, b = i, i + 1
+                    c, e = k + 1, k + 2 if k + 2 <= n else None
+                    old = d(a, b) + (d(c, e) if e is not None else 0.0)
+                    new = d(a, c) + (d(b, e) if e is not None else 0.0)
+                    if new + 1e-9 < old:
+                        pts[b:c + 1] = pts[b:c + 1][::-1].copy()
+                        route[i:k + 1] = route[i:k + 1][::-1]
+                        improved = True
+    return route
+
+
+def order_loops(loops: list, mode: str = "default", start=(0.0, 0.0)) -> list:
+    """Порядок обработки выбранных контуров. Единица порядка — деталь (все выбранные её контуры вместе):
+    внутри детали сначала сверловка/выборка/отверстия, контур — последним."""
+    if len(loops) < 2:
+        return list(loops)
+    if mode == "default":
+        return sorted(loops, key=lambda l: (_KIND_RANK.get(l.kind, 3) if l.kind != "outer" else 3, -l.bbox[3], l.bbox[0]))
+    units: dict = {}
+    for l in loops:
+        units.setdefault(l.part if l.part >= 0 else -1 - l.id, []).append(l)
+    U = list(units.values())
+    info = []
+    for u in U:
+        x0, y0, x1, y1 = _bbox(u)
+        info.append({"u": u, "cx": (x0 + x1) / 2, "cy": (y0 + y1) / 2, "size": min(x1 - x0, y1 - y0),
+                     "area": (x1 - x0) * (y1 - y0)})
+    med = float(np.median([i["size"] for i in info])) or 1.0
+    tol = 0.5 * med
+    if mode == "bt":
+        info = _lines(info, lambda i: i["cy"], lambda i: i["cx"], tol)
+    elif mode == "tb":
+        info = _lines(info, lambda i: -i["cy"], lambda i: i["cx"], tol)
+    elif mode == "lr":
+        info = _lines(info, lambda i: i["cx"], lambda i: i["cy"], tol)
+    elif mode == "rl":
+        info = _lines(info, lambda i: -i["cx"], lambda i: i["cy"], tol)
+    elif mode == "small":
+        info = sorted(info, key=lambda i: (round(i["size"], 1), i["area"]))
+    elif mode == "large":
+        info = sorted(info, key=lambda i: (-round(i["size"], 1), -i["area"]))
+    elif mode == "opt":
+        c = np.array([[i["cx"], i["cy"]] for i in info])
+        info = [info[j] for j in _nn_order(c, start)]
+    res = []
+    for i in info:
+        u = i["u"]
+        ctr = np.array([[float(l.pts[:, 0].mean()), float(l.pts[:, 1].mean())] for l in u])
+        if mode == "opt" and len(u) > 2:
+            last = res[-1].pts.mean(axis=0) if res else np.asarray(start, float)
+            order = _nn_order(ctr, last)
+            u = [u[j] for j in order]
+            u.sort(key=lambda l: 1 if l.kind == "outer" else 0)       # контур детали — последним
+        else:
+            u = sorted(u, key=lambda l: (_KIND_RANK.get(l.kind, 3), -l.bbox[3], l.bbox[0]))
+            if mode in ("bt", "tb", "lr", "rl"):
+                kk = {"bt": lambda l: l.pts[:, 1].mean(), "tb": lambda l: -l.pts[:, 1].mean(),
+                      "lr": lambda l: l.pts[:, 0].mean(), "rl": lambda l: -l.pts[:, 0].mean()}[mode]
+                u = sorted(u, key=lambda l: (1 if l.kind == "outer" else 0, kk(l)))
+        res += u
+    return res
+
+
+def detach_part(loops: list, paths: list, part: int, sheet_key: int, margin: float = 10.0):
+    """Деталь №part с листа → отдельный лист: деталь сдвинута к нулю (отступ margin), траектории скопированы со сдвигом.
+    -> (новые контуры, новые траектории, ширина, высота, имя детали)."""
+    import dataclasses
+    pl = [l for l in loops if l.part == part]
+    if not pl:
+        raise ValueError("нет такой детали")
+    xs = np.concatenate([l.pts[:, 0] for l in pl])
+    ys = np.concatenate([l.pts[:, 1] for l in pl])
+    x0, y0, x1, y1 = float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())
+    dx, dy = margin - x0, margin - y0
+    mp, nl = {}, []
+    for n, l in enumerate(pl):
+        m = dataclasses.replace(l, id=n, sheet=sheet_key, pts=l.pts + np.array([dx, dy]), part=0)
+        mp[l.id] = m
+        nl.append(m)
+    npaths = []
+    for p in paths:
+        if p.loop.id in mp:
+            q = dataclasses.replace(p, loop=mp[p.loop.id])
+            if p.start_xy is not None:
+                q.start_xy = (p.start_xy[0] + dx, p.start_xy[1] + dy)
+            npaths.append(q)
+    outer = next((l for l in pl if l.kind == "outer"), pl[0])
+    return nl, npaths, x1 - x0 + 2 * margin, y1 - y0 + 2 * margin, outer.name or "деталь"
+
+
 def sheet_signature(sheet) -> str:
     """Короткий отпечаток раскладки листа: если раскладку пересчитали, траектории устарели."""
     parts = [f"{len(sheet.placed)}"]
@@ -140,6 +286,7 @@ class CamPath:
     depth_extra: float = -1.0        # доп. глубина; -1 — как у фрезы
     depth_value: float = 0.0         # заданная глубина обработки, мм (0 — насквозь: толщина + доп. глубина)
     start_xy: tuple | None = None    # точка врезания, поставленная вручную на линии контура (координаты листа)
+    enabled: bool = True             # выключенная траектория остаётся в списке, но не попадает в программу
 
     def __post_init__(self):
         if not self.name:
@@ -301,6 +448,8 @@ def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, s
     tf = (lambda x, y: machine.to_machine_xy(x, y, sheet_w, sheet_h)) if machine is not None else None
     last_key = None
     for p in paths:
+        if not p.enabled:
+            continue
         cs = p.cam_settings(arcs=post.has_arcs, home_z=home_z, clearance=clearance)
         if p.op == "drill" and p.center_drill:
             c = p.loop.center
@@ -320,5 +469,5 @@ def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, s
         groups[-1][1].extend(moves)
     if not groups:
         return "", warns + ["Нет траекторий для записи"]
-    th = max((p.thickness for p in paths), default=16.0)
+    th = max((p.thickness for p in paths if p.enabled), default=16.0)
     return post.generate(groups, name, (sheet_w, sheet_h, th)), warns

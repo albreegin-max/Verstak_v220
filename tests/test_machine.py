@@ -56,3 +56,16 @@ def test_sheet_fits():
     assert m.sheet_fits(2800, 2070)          # лист повёрнут на 90°
     m.orientation = "h"
     assert not m.sheet_fits(2800, 2070)      # длинная сторона 2800 > стол по X 2100
+
+
+def test_preview_geometry():
+    from catnesting.cam import preview as pv
+    for op, side in (("cut", "out"), ("cut", "in"), ("cut", "on"), ("pocket", ""), ("drill", "")):
+        sc = pv.scene(op, side)
+        assert len(sc["path"]) > 3 and sc["title"]
+        x, y, a = pv.point_at(sc["path"], 0.37, sc["closed"])
+        assert 0 <= x <= pv.W and 0 <= y <= pv.H
+        assert pv.chevrons(sc["path"], closed=sc["closed"])
+    out = pv.scene("cut", "out")["path"]
+    inn = pv.scene("cut", "in")["path"]
+    assert out[:, 0].max() > inn[:, 0].max()          # снаружи путь шире, чем внутри

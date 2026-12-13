@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np  # noqa: E402
 
 from catnesting.cam.machine import Machine  # noqa: E402
-from catnesting.cam.paths import CamPath, Loop, default_path, extract_loops, nearest_vertex, paths_program, sheet_signature  # noqa: E402
+from catnesting.cam.paths import detach_part, CamPath, Loop, default_path, extract_loops, nearest_vertex, paths_program, sheet_signature  # noqa: E402
 from catnesting.cam.post import Post  # noqa: E402
 from catnesting.cam.tools import Tool  # noqa: E402
 from catnesting.core.project import Project, SheetSettings  # noqa: E402
@@ -117,3 +117,84 @@ def test_loops_know_their_part():
     # у каждой детали ровно один внешний контур
     for k in range(len(sh.placed)):
         assert sum(1 for l in loops if l.part == k and l.kind == "outer") == 1
+
+
+def _sq(i, x, y, s, part, kind="outer"):
+    import numpy as np
+    from catnesting.cam.paths import Loop
+    return Loop(i, 0, kind, np.array([[x, y], [x + s, y], [x + s, y + s], [x, y + s]], float), part=part)
+
+
+def test_order_modes():
+    import numpy as np
+    from catnesting.cam.paths import order_loops
+    L = [_sq(p * 10 + 0, (p % 3) * 100, (p // 3) * 100, 50 + p, p) for p in range(9)]
+    import random
+    random.Random(1).shuffle(L)
+    bt = order_loops(L, "bt")
+    assert [l.part // 3 for l in bt] == sorted(l.part // 3 for l in bt)           # ряды снизу вверх
+    tb = order_loops(L, "tb")
+    assert [l.part // 3 for l in tb] == sorted((l.part // 3 for l in tb), reverse=True)
+    lr = order_loops(L, "lr")
+    assert [l.part % 3 for l in lr] == sorted(l.part % 3 for l in lr)
+    rl = order_loops(L, "rl")
+    assert [l.part % 3 for l in rl] == sorted((l.part % 3 for l in rl), reverse=True)
+    sm = order_loops(L, "small")
+    assert [l.part for l in sm] == sorted(l.part for l in sm)                     # габарит растёт вместе с номером
+    lg = order_loops(L, "large")
+    assert [l.part for l in lg] == sorted((l.part for l in lg), reverse=True)
+
+    def run(order):
+        c = np.array([l.pts.mean(axis=0) for l in order])
+        return float(np.hypot(*(c[1:] - c[:-1]).T).sum())
+    assert run(order_loops(L, "opt", (0, 0))) <= run(L) + 1e-6
+    assert len(order_loops(L, "opt")) == 9
+
+
+def test_order_holes_before_outline():
+    from catnesting.cam.paths import order_loops
+    L = [_sq(0, 0, 0, 100, 0, "outer"), _sq(1, 10, 10, 5, 0, "inner"), _sq(2, 30, 30, 5, 0, "drill"),
+         _sq(3, 200, 0, 100, 1, "outer"), _sq(4, 210, 10, 5, 1, "inner")]
+    for mode in ("bt", "opt", "small", "lr"):
+        o = order_loops(L, mode)
+        for part in (0, 1):
+            idx = [k for k, l in enumerate(o) if l.part == part]
+            assert o[idx[-1]].kind == "outer"                                       # контур — последним внутри детали
+
+
+def test_disabled_paths_are_skipped():
+    posts = glob.glob(os.path.join(ROOT, "catnesting", "cam", "posts", "*.con"))
+    post = Post.from_file(sorted(posts)[0])
+    loops = extract_loops(_sheet(), 0)
+    t = Tool("A", diameter=6, number=1)
+    ps = [default_path(l, t, 16.0) for l in loops][:4]
+    full, _ = paths_program(ps, post, "t", 2000, 1200, Machine())
+    for p in ps[1:]:
+        p.enabled = False
+    part, _ = paths_program(ps, post, "t", 2000, 1200, Machine())
+    assert 0 < len(part) < len(full)
+    ps[0].enabled = False
+    none, w = paths_program(ps, post, "t", 2000, 1200, Machine())
+    assert none == ""
+
+
+def test_detach_part():
+    import numpy as np
+    loops = extract_loops(_sheet(), 0)
+    t = Tool("A", diameter=6, number=1)
+    ps = [default_path(l, t, 16.0) for l in loops]
+    part = loops[0].part
+    ps[0].start_xy = tuple(loops[0].pts[0])
+    nl, npaths, w, h, name = detach_part(loops, ps, part, 1000, 10.0)
+    xs = np.concatenate([l.pts[:, 0] for l in nl])
+    ys = np.concatenate([l.pts[:, 1] for l in nl])
+    assert abs(xs.min() - 10) < 1e-6 and abs(ys.min() - 10) < 1e-6
+    assert abs(w - (xs.max() + 10)) < 1e-6 and abs(h - (ys.max() + 10)) < 1e-6
+    assert all(l.sheet == 1000 and l.part == 0 for l in nl)
+    assert len(npaths) == len([p for p in ps if p.loop.part == part])
+    assert all(p.contour() is not None for p in npaths)
+    sp = [p for p in npaths if p.start_xy is not None][0]
+    assert abs(sp.start_xy[0] - nl[[l.id for l in nl].index(sp.loop.id)].pts[0][0]) < 1e-6
+    post = Post.from_file(sorted(glob.glob(os.path.join(ROOT, "catnesting", "cam", "posts", "*.con")))[0])
+    text, _ = paths_program(npaths, post, "t", w, h, Machine())
+    assert "G1" in text or "G01" in text

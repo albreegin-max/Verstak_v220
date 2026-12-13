@@ -130,6 +130,8 @@ class PathView(QGraphicsView):
             self.sc.addItem(it)
             self.items_by_id[l.id] = it
         self._draw_paths()
+        self._hl_items = []
+        self.set_highlight(getattr(self, "hl_ks", []), scroll=False)
         self.sc.setSceneRect(self.fit_rect.adjusted(-200, -200, 200, 200))
         orient = getattr(machine, "orientation", "h")
         if not keep_view or not self._fitted or orient != getattr(self, "_fit_orient", orient):
@@ -326,6 +328,50 @@ class PathView(QGraphicsView):
                 nxt += gap
             run += L
 
+    def set_highlight(self, ks, scroll: bool = True):
+        """Подсветка выбранных в списке траекторий на листе."""
+        self.hl_ks = list(ks)
+        for it in getattr(self, "_hl_items", []):
+            try:
+                self.sc.removeItem(it)
+            except Exception:
+                pass
+        self._hl_items = []
+        rect = None
+        for k in self.hl_ks:
+            if not (0 <= k < len(self.paths)):
+                continue
+            p = self.paths[k]
+            rings = p.contours() or ([p.contour()] if p.contour() is not None else [])
+            if not rings:
+                continue
+            path = QPainterPath()
+            for r in rings:
+                path.addPath(_poly_path(r))
+            glow = QGraphicsPathItem(path)
+            gp = QPen(QColor(255, 214, 64, 120), p.tool.diameter + 6)
+            gp.setJoinStyle(Qt.RoundJoin)
+            gp.setCapStyle(Qt.RoundCap)
+            glow.setPen(gp)
+            glow.setZValue(7)
+            glow.setAcceptedMouseButtons(Qt.NoButton)
+            line = QGraphicsPathItem(path)
+            lp = QPen(QColor(255, 140, 0), 0)
+            lp.setCosmetic(True)
+            lp.setWidthF(2.6)
+            line.setPen(lp)
+            line.setZValue(8)
+            line.setAcceptedMouseButtons(Qt.NoButton)
+            self.sc.addItem(glow)
+            self.sc.addItem(line)
+            self._hl_items += [glow, line]
+            br = path.boundingRect()
+            rect = br if rect is None else rect.united(br)
+        if scroll and rect is not None and len(self.hl_ks) == 1:
+            vis = self.mapToScene(self.viewport().rect()).boundingRect()
+            if not vis.contains(rect):
+                self.centerOn(rect.center())
+
     def _draw_paths(self):
         col = QColor(95, 140, 170)                                # все траектории — один спокойный серо-голубой
         ink = QColor(28, 30, 36)                                  # стрелки направления — почти чёрные
@@ -337,6 +383,16 @@ class PathView(QGraphicsView):
             path = QPainterPath()
             for r in rings:
                 path.addPath(_poly_path(r))
+            if not p.enabled:                                         # выключенная: только бледная пунктирная линия
+                off = QGraphicsPathItem(path)
+                op_ = QPen(QColor(150, 156, 168, 110), 0)
+                op_.setCosmetic(True)
+                op_.setStyle(Qt.DashLine)
+                off.setPen(op_)
+                off.setZValue(2)
+                off.setAcceptedMouseButtons(Qt.NoButton)
+                self.sc.addItem(off)
+                continue
             swath = QGraphicsPathItem(path)                       # пятно контакта фрезы: полоса шириной в диаметр
             pen = QPen(QColor(col.red(), col.green(), col.blue(), 70), p.tool.diameter)
             pen.setJoinStyle(Qt.RoundJoin)
@@ -405,8 +461,11 @@ class PathView(QGraphicsView):
 
     def _nearest_path_point(self, x: float, y: float):
         best = None
-        from PySide6.QtWidgets import QApplication
-        every = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)     # Shift — разрешить и внутренние контуры
+        try:
+            from PySide6.QtWidgets import QApplication
+            every = bool(int(QApplication.keyboardModifiers().value) & int(Qt.ShiftModifier.value))   # Shift — и внутренние контуры
+        except Exception:
+            every = False
         has_outer = any(p.loop.kind == "outer" for p in self.paths)
         for k, p in enumerate(self.paths):
             if p.op == "drill" and p.center_drill:
