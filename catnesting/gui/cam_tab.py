@@ -523,6 +523,7 @@ class MachinePage(QWidget):
         self.btn_make.clicked.connect(self._make)
         ll.addWidget(self._section_machine())
         ll.addWidget(self._section_tools())
+        ll.addWidget(self._section_layers())
         ll.addWidget(self._section_mode())
         ll.addStretch(1)
         sa = QScrollArea()
@@ -580,15 +581,6 @@ class MachinePage(QWidget):
         root.addLayout(mid, 1)
         # --- правая колонка: траектории
         right = QVBoxLayout()
-        right.addWidget(self.btn_make)
-        right.addWidget(QLabel("<b>Слои</b> (галочка — показать; клик — выделить всё на слое)"))
-        self.lst_layers = QListWidget()
-        self.lst_layers.setMinimumHeight(150)
-        self.lst_layers.setMaximumHeight(230)
-        self.lst_layers.itemChanged.connect(self._layer_toggled)
-        self.lst_layers.itemClicked.connect(self._layer_clicked)
-        right.addWidget(self.lst_layers)
-        self._chk_changed = False
         right.addWidget(QLabel("<b>Траектории</b> по фрезам (Ctrl/Shift — несколько; порядок — ▲ ▼)"))
         from PySide6.QtWidgets import QTreeWidget
         self.paths = QTreeWidget()
@@ -651,7 +643,7 @@ class MachinePage(QWidget):
         b.clicked.connect(self.machines_requested.emit)
         row = QHBoxLayout()
         self.lb_mname = QLabel()
-        self.lb_mname.setStyleSheet("font-weight:bold; font-size:15px;")
+        self.lb_mname.setStyleSheet("font-weight:500; font-size:14px;")
         self.cb_machine.setVisible(False)
         row.addWidget(self.lb_mname, 1)
         row.addWidget(b)
@@ -690,11 +682,27 @@ class MachinePage(QWidget):
         s.form.addRow(self.lb_tool_hint)
         return s
 
+    def _section_layers(self) -> QWidget:
+        """Кнопка «Создать траектории» и слои листа — сразу под списком фрез."""
+        s = Section("Слои и создание траекторий", True)
+        s.form.addRow(self.btn_make)
+        self.lst_layers = QListWidget()
+        self.lst_layers.setMinimumHeight(150)
+        self.lst_layers.setMaximumHeight(230)
+        self.lst_layers.itemChanged.connect(self._layer_toggled)
+        self.lst_layers.itemClicked.connect(self._layer_clicked)
+        lb = QLabel("Слои (галочка — показать; клик — выделить всё на слое)")
+        lb.setWordWrap(True)
+        s.form.addRow(lb)
+        s.form.addRow(self.lst_layers)
+        self._chk_changed = False
+        return s
+
     def _section_mode(self) -> QWidget:
         s = Section("Режим создания траекторий", True)
         s.setObjectName("FeatureBox")
         s.setAttribute(Qt.WA_StyledBackground, True)
-        s.setStyleSheet("#FeatureBox { border: 2px solid #8be04a; border-radius: 10px; background: rgba(139,224,74,0.07); }")
+        s.setStyleSheet("#FeatureBox { border: 1px solid #8be04a; border-radius: 10px; background: rgba(139,224,74,0.05); }")
         self.mode = "manual"
         self.bg = QButtonGroup(self)
         for i, (k, t) in enumerate(self.MODES):
@@ -1329,7 +1337,7 @@ class CamTab(QWidget):
         b.setFixedSize(18, 18)
         b.setCursor(Qt.PointingHandCursor)
         b.setToolTip(f"Удалить станок «{name}»")
-        b.setStyleSheet("QPushButton{background:transparent;border:none;border-radius:9px;color:#8a93a3;font-size:15px;padding:0;}"
+        b.setStyleSheet("QPushButton{background:transparent;border:none;border-radius:9px;color:#8a93a3;font-size:14px;padding:0;}"
                         "QPushButton:hover{background:rgba(139,224,74,0.25);color:#ffffff;}")
         b.clicked.connect(lambda *_: self._close_machine(self._names.index(name)) if name in self._names else None)
         return b

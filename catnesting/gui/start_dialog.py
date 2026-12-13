@@ -20,7 +20,7 @@ class StartDialog(QDialog):
         self.folder = folder
         lay = QVBoxLayout(self)
         lay.setSpacing(10)
-        t = QLabel(f"<div style='font-size:34px; font-weight:700; letter-spacing:1px'>{BRAND}</div>"
+        t = QLabel(f"<div style='font-size:34px; font-weight:600; letter-spacing:1px'>{BRAND}</div>"
                    f"<div style='font-size:15px'>{BRAND_TAGLINE}</div>")
         lay.addWidget(t)
         c = QLabel(f"<span style='color:gray'>v{__version__} · {BRAND_CREDIT}</span>")
