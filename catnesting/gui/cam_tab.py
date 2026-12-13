@@ -6,12 +6,12 @@ import os
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-                               QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QMessageBox, QPushButton,
+                               QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
                                QRadioButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 from ..cam.machine import ORIENT, ORIGINS, Z_REFS, load_machines
 from ..cam.tools import KINDS, MAT_GROUPS, PLUNGE, READY_KINDS, Tool, load_groups, load_tools, save_groups, save_tools
-from ..cam.paths import PLUNGE_NAME, PLUNGE_SYMBOL, SIDES, CamPath, default_path, extract_loops, path_warnings, paths_program, sheet_signature
+from ..cam.paths import OPS, PLUNGE_NAME, PLUNGE_SYMBOL, SIDES, CamPath, default_path, extract_loops, path_warnings, paths_program, sheet_signature
 from .path_view import PathView
 from .widgets import Section
 
@@ -195,8 +195,8 @@ class ToolDialog(QDialog):
         self.cw.setCurrentIndex(1 if t.clockwise else 0)
         f.addRow("Станок", self.machine)
         f.addRow("Название", self.name)
-        f.addRow("Группа", self.group)
-        f.addRow("Тип фрезы", self.kind)
+        f.addRow("Тип фрез", self.group)
+        f.addRow("Конструкция", self.kind)
         f.addRow("", self.pic)
         self.lb_ready = QLabel("Этот тип пока не рабочий: параметры сохраняются, траектории по нему не строятся.")
         self.lb_ready.setWordWrap(True)
@@ -263,6 +263,12 @@ class PathDialog(QDialog):
             self.tool.addItem(t.title, i)
             if t is path.tool or (t.name == path.tool.name and t.number == path.tool.number):
                 self.tool.setCurrentIndex(i)
+        self.op = QComboBox()
+        for k, v in OPS.items():
+            self.op.addItem(v, k)
+        self.op.setCurrentIndex(max(0, self.op.findData(path.op)))
+        self.depth = _d(0, 200, path.depth_value, 2, " мм", 0.5)
+        self.depth.setToolTip("0 — насквозь (толщина + доп. глубина)")
         self.side = QComboBox()
         for k, v in SIDES.items():
             self.side.addItem(v, k)
@@ -281,7 +287,9 @@ class PathDialog(QDialog):
         self.pfeed = _d(0, 60, (path.plunge_feed or path.tool.plunge_feed) / 1000.0, 2, " м/мин", 0.5)
         f.addRow("Название", self.name)
         f.addRow("Фреза", self.tool)
-        f.addRow("Сторона", self.side)
+        f.addRow("Тип обработки", self.op)
+        f.addRow("Глубина (0 — насквозь)", self.depth)
+        f.addRow("Сторона фрезы", self.side)
         f.addRow("Фрезерование", self.climb)
         f.addRow("Врезание", self.plunge)
         f.addRow("Толщина плиты", self.thick)
@@ -303,6 +311,8 @@ class PathDialog(QDialog):
         p = self.p
         p.name = self.name.text().strip() or p.name
         p.tool = self.tools[self.tool.currentData()]
+        p.op = self.op.currentData()
+        p.depth_value = self.depth.value()
         p.side = self.side.currentData()
         p.climb = self.climb.currentIndex() == 1
         p.plunge = self.plunge.currentData()
@@ -313,16 +323,72 @@ class PathDialog(QDialog):
         p.plunge_feed = self.pfeed.value() * 1000.0
 
 
-class CamTab(QWidget):
-    """Левая колонка: красная кнопка, станок, фрезы, режим; в центре — лист; справа — список траекторий."""
+class MakeDialog(QDialog):
+    """Окно «Создать траектории»: режим фрезерования (3 вида), сторона фрезы, глубина, направление."""
+    CLIMB = {"tool": "Как в настройках фрезы", "conv": "Встречное", "climb": "Попутное"}
+
+    def __init__(self, n: int, tool: Tool, last: dict, parent=None, default_op: str = "cut"):
+        super().__init__(parent)
+        self.setWindowTitle("Создать траектории")
+        self.setMinimumWidth(460)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"Контуров: <b>{n}</b> · фреза: <b>{tool.title}</b>"))
+        lay.addWidget(QLabel("<b>Режим фрезерования</b>"))
+        self.bg = QButtonGroup(self)
+        info = {"cut": "Вдоль вектора — резка/вырез по линии; сторона фрезы выбирается ниже",
+                "pocket": "Выборка — снять материал по всей площади контура концентрическими проходами",
+                "drill": "Сверление — отверстие: прямым врезанием, если Ø≈Ø фрезы, иначе фрезой по окружности"}
+        self.rb = {}
+        for k in ("cut", "pocket", "drill"):
+            r = QRadioButton(info[k])
+            r.toggled.connect(self._op_changed)
+            self.bg.addButton(r)
+            lay.addWidget(r)
+            self.rb[k] = r
+        op = last.get("op") or default_op
+        self.rb.get(op, self.rb["cut"]).setChecked(True)
+        f = QFormLayout()
+        self.side = QComboBox()
+        for k, v in SIDES.items():
+            self.side.addItem({"auto": "Авто (снаружи детали / внутри отверстия)", "out": "Снаружи вектора",
+                               "in": "Внутри вектора", "on": "Вдоль вектора (центр фрезы по линии)"}.get(k, v), k)
+        self.side.setCurrentIndex(max(0, self.side.findData(last.get("side", "auto"))))
+        self.depth = _d(0, 200, last.get("depth", 0.0), 2, " мм", 0.5)
+        self.depth.setToolTip("0 — насквозь, либо глубина из слоя")
+        self.climb = QComboBox()
+        for k, v in self.CLIMB.items():
+            self.climb.addItem(v, k)
+        self.climb.setCurrentIndex(max(0, self.climb.findData(last.get("climb", "tool"))))
+        f.addRow("Сторона фрезы", self.side)
+        f.addRow("Глубина (0 — насквозь)", self.depth)
+        f.addRow("Направление", self.climb)
+        lay.addLayout(f)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self._op_changed()
+
+    def _op_changed(self, *_):
+        if hasattr(self, "side"):
+            self.side.setEnabled(self.rb["cut"].isChecked())
+
+    def values(self) -> dict:
+        op = next((k for k, r in self.rb.items() if r.isChecked()), "cut")
+        return {"op": op, "side": self.side.currentData(), "depth": self.depth.value(), "climb": self.climb.currentData()}
+
+
+class MachinePage(QWidget):
+    """Страница одного станка. Левая колонка: красная кнопка, станок, фрезы, режим; в центре — лист; справа — список траекторий."""
     back_requested = Signal()
     machines_requested = Signal()
 
     MODES = [("manual", "Ручной"), ("semi", "Полуавтомат"), ("auto", "Автомат")]
 
-    def __init__(self, get_context, parent=None):
+    def __init__(self, get_context, machine_name: str = "", parent=None):
         """get_context() -> dict(thickness, diameter, material, sheet) — данные из раскладки."""
         super().__init__(parent)
+        self.fixed_machine = machine_name
         self.get_context = get_context
         self.tools = load_tools()
         root = QHBoxLayout(self)
@@ -336,7 +402,6 @@ class CamTab(QWidget):
         self.btn_make.setObjectName("DangerBtn")
         self.btn_make.setMinimumHeight(48)
         self.btn_make.clicked.connect(self._make)
-        ll.addWidget(self.btn_make)
         ll.addWidget(self._section_machine())
         ll.addWidget(self._section_tools())
         ll.addWidget(self._section_mode())
@@ -358,18 +423,22 @@ class CamTab(QWidget):
         self.cb_sheet.currentIndexChanged.connect(self._sheet_changed)
         bar.addWidget(QLabel("Лист:"))
         bar.addWidget(self.cb_sheet)
-        self.chk_outer = QCheckBox("Внешние")
-        self.chk_inner = QCheckBox("Отверстия и пазы")
-        for c, k in ((self.chk_outer, "outer"), (self.chk_inner, "inner")):
+        for c, k in ((QCheckBox("Внешние"), "outer"), (QCheckBox("Отверстия"), "inner"),
+                     (QCheckBox("Сверловка"), "drill"), (QCheckBox("Пазы/выборки"), "pocket")):
             c.setChecked(True)
             c.toggled.connect(lambda on, kk=k: self.view.set_kind_visible(kk, on))
             bar.addWidget(c)
+        self.cb_selmode = QComboBox()
+        self.cb_selmode.addItem("Выбор: один вектор", "one")
+        self.cb_selmode.addItem("Выбор: вся деталь (внешний + внутренние)", "part")
+        self.cb_selmode.setToolTip("Один вектор — выделяется только тот контур, по которому кликнули.\nВся деталь — выделяется внешний контур вместе со всеми отверстиями и пазами детали.")
+        self.cb_selmode.currentIndexChanged.connect(lambda *_: self.view.set_select_mode(self.cb_selmode.currentData()))
+        bar.addWidget(self.cb_selmode)
         b_all = QPushButton("Выбрать всё")
         b_all.clicked.connect(self._select_all)
-        self.btn_start = QPushButton("Точка врезания")
+        self.btn_start = QPushButton("Точка врезания (G)")
         self.btn_start.setCheckable(True)
-        self.btn_start.setToolTip("Включите и кликните рядом с вершиной контура траектории — врезание начнётся там")
-        self.btn_start.toggled.connect(lambda on: setattr(self.view, "mode", "start" if on else "select"))
+        self.btn_start.setToolTip("Клавиша G: затем кликните на векторе траектории — врезание начнётся в этой точке. Esc — выход.")
         b_fit = QPushButton("Показать всё")
         b_fit.clicked.connect(lambda: self.view.fit())
         for b in (b_all, self.btn_start, b_fit):
@@ -378,14 +447,29 @@ class CamTab(QWidget):
         mid.addLayout(bar)
         self.view = PathView()
         self.view.selection_changed.connect(self._selection)
+        self.btn_start.toggled.connect(self._start_mode)
+        self.view.toggle_start.connect(lambda: self.btn_start.setChecked(not self.btn_start.isChecked()))
         self.view.start_picked.connect(self._start_picked)
         mid.addWidget(self.view, 1)
         self.lb_sel = QLabel("Выделите контуры кликом или рамкой (слева направо — целиком внутри рамки), выберите фрезу и нажмите «Создать траектории».")
         self.lb_sel.setWordWrap(True)
         mid.addWidget(self.lb_sel)
+        lg = QLabel("Штриховка ╱ — материал детали · без штриховки — сквозное (отверстие, вырез) · клетка — не сквозной паз/сверловка")
+        lg.setStyleSheet("color:#9aa3b0;")
+        lg.setWordWrap(True)
+        mid.addWidget(lg)
         root.addLayout(mid, 1)
         # --- правая колонка: траектории
         right = QVBoxLayout()
+        right.addWidget(self.btn_make)
+        right.addWidget(QLabel("<b>Слои</b> (галочка — показать; клик — выделить всё на слое)"))
+        self.lst_layers = QListWidget()
+        self.lst_layers.setMinimumHeight(150)
+        self.lst_layers.setMaximumHeight(230)
+        self.lst_layers.itemChanged.connect(self._layer_toggled)
+        self.lst_layers.itemClicked.connect(self._layer_clicked)
+        right.addWidget(self.lst_layers)
+        self._chk_changed = False
         right.addWidget(QLabel("<b>Траектории</b> (порядок реза: перетаскивайте)"))
         self.paths = QListWidget()
         self.paths.setDragDropMode(QAbstractItemView.InternalMove)
@@ -421,7 +505,10 @@ class CamTab(QWidget):
         b = QPushButton("Станки…")
         b.clicked.connect(self.machines_requested.emit)
         row = QHBoxLayout()
-        row.addWidget(self.cb_machine, 1)
+        self.lb_mname = QLabel()
+        self.lb_mname.setStyleSheet("font-weight:bold; font-size:15px;")
+        self.cb_machine.setVisible(False)
+        row.addWidget(self.lb_mname, 1)
         row.addWidget(b)
         s.form.addRow(row)
         self.lb_machine = QLabel()
@@ -435,12 +522,12 @@ class CamTab(QWidget):
         self.cb_group.currentIndexChanged.connect(self._fill_tools)
         grow = QHBoxLayout()
         grow.addWidget(self.cb_group, 1)
-        bg = QPushButton("Группы…")
+        bg = QPushButton("Типы…")
         bg.clicked.connect(self._edit_groups)
         grow.addWidget(bg)
-        s.form.addRow("Группа", grow)
+        s.form.addRow("Тип фрез", grow)
         self.lst_tools = QListWidget()
-        self.lst_tools.setMinimumHeight(190)
+        self.lst_tools.setMinimumHeight(380)
         from PySide6.QtCore import QSize
         self.lst_tools.setIconSize(QSize(36, 36))
         self.lst_tools.itemDoubleClicked.connect(lambda *_: self._edit_tool())
@@ -480,16 +567,13 @@ class CamTab(QWidget):
     # ----- логика
     def refresh(self):
         """Вызывается при показе вкладки: подтягивает толщину/диаметр/материал из раскладки и станки."""
-        cur = self.cb_machine.currentText()
+        cur = self.fixed_machine or self.cb_machine.currentText()
         self.cb_machine.blockSignals(True)
         self.cb_machine.clear()
         self.machines = load_machines()
         for m in self.machines:
             self.cb_machine.addItem(m.name)
         i = self.cb_machine.findText(cur)
-        if i < 0:
-            from PySide6.QtCore import QSettings
-            i = self.cb_machine.findText(str(QSettings("CatNesting", "CatNesting").value("machine_current", "") or ""))
         self.cb_machine.setCurrentIndex(max(0, i))
         self.cb_machine.blockSignals(False)
         self._machine_changed()
@@ -512,9 +596,8 @@ class CamTab(QWidget):
         i = self.cb_machine.currentIndex()
         if 0 <= i < len(self.machines):
             m = self.machines[i]
-            self.lb_machine.setText(f"{ORIENT[m.orientation]}<br>Начало: {ORIGINS[m.origin]} · Z: {Z_REFS[m.z_ref]}")
-            from PySide6.QtCore import QSettings
-            QSettings("CatNesting", "CatNesting").setValue("machine_current", m.name)
+            self.lb_machine.setText(f"{ORIENT[m.orientation]}<br>Начало: {ORIGINS[m.origin]} · Z: {Z_REFS[m.z_ref]}<br><i>Вид повёрнут как у станка: X вправо, Y вверх.</i>")
+            self.lb_mname.setText(m.name)
 
     def _fill_tools(self, *_):
         g = self.cb_group.currentText()
@@ -626,7 +709,49 @@ class CamTab(QWidget):
             self.cb_sheet.blockSignals(False)
             self._sheet_changed()
         elif not sheets:
-            self.view.set_data(c.get("sheet_w") or 2800, c.get("sheet_h") or 2070, [], [])
+            self.view.set_data(c.get("sheet_w") or 2800, c.get("sheet_h") or 2070, [], [], machine=self._cur_machine())
+
+    LKIND = {"outer": "контур детали", "inner": "сквозные", "drill": "сверловка", "pocket": "паз / выборка"}
+
+    def _fill_layers(self):
+        """Слои текущего листа: по ним удобно выбрать все отверстия одной глубины, все пазы и т. п."""
+        info: dict = {}
+        for l in self.sheet_loops.get(self._cur_sheet(), []):
+            d = info.setdefault(l.layer or "—", {"n": 0, "kind": l.kind, "depth": l.depth, "dia": l.diameter})
+            d["n"] += 1
+        order = {"outer": 0, "inner": 1, "drill": 2, "pocket": 3}
+        self.lst_layers.blockSignals(True)
+        self.lst_layers.clear()
+        for name, d in sorted(info.items(), key=lambda kv: (order.get(kv[1]["kind"], 9), kv[1]["depth"], kv[0])):
+            txt = f"{name} — {self.LKIND.get(d['kind'], d['kind'])}"
+            if d["kind"] in ("drill", "pocket"):
+                txt += f", гл. {d['depth']:g} мм" if d["depth"] else ""
+                if d["kind"] == "drill" and d["dia"]:
+                    txt += f", Ø{d['dia']:g}"
+            txt += f" · {d['n']} шт"
+            it = QListWidgetItem(txt)
+            it.setData(Qt.UserRole, name)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Unchecked if name in self.view.hidden_layers else Qt.Checked)
+            self.lst_layers.addItem(it)
+        self.lst_layers.blockSignals(False)
+
+    def _layer_toggled(self, it):
+        self._chk_changed = True
+        self.view.set_layer_visible(it.data(Qt.UserRole), it.checkState() == Qt.Checked)
+
+    def _layer_clicked(self, it):
+        if self._chk_changed:
+            self._chk_changed = False
+            return
+        name = it.data(Qt.UserRole)
+        self.view.select_layer(name)
+        self.lb_sel.setText(f"Выделен слой {name}. Нажмите «Создать траектории» и выберите режим.")
+
+    def _cur_machine(self):
+        i = self.cb_machine.currentIndex()
+        ms = getattr(self, "machines", [])
+        return ms[i] if 0 <= i < len(ms) else None
 
     def _cur_sheet(self) -> int:
         return max(0, self.cb_sheet.currentIndex())
@@ -635,7 +760,8 @@ class CamTab(QWidget):
         i = self._cur_sheet()
         c = self._ctx
         self.view.set_data(c.get("sheet_w") or 2800, c.get("sheet_h") or 2070, self.sheet_loops.get(i, []),
-                           self.sheet_paths.get(i, []))
+                           self.sheet_paths.get(i, []), machine=self._cur_machine())
+        self._fill_layers()
         self._fill_paths()
 
     def _select_all(self):
@@ -643,7 +769,7 @@ class CamTab(QWidget):
 
     def _selection(self, ids: list):
         n_out = sum(1 for i in ids if self.view.loops[i].kind == "outer")
-        self.lb_sel.setText(f"Выбрано контуров: {len(ids)} (внешних {n_out}, отверстий {len(ids) - n_out}). "
+        self.lb_sel.setText(f"Выбрано контуров: {len(ids)} (внешних {n_out}, прочих {len(ids) - n_out}). "
                             "Выберите фрезу в списке и нажмите «Создать траектории».")
 
     def _fill_paths(self):
@@ -659,7 +785,7 @@ class CamTab(QWidget):
         i = self._cur_sheet()
         sel = self.view.selected_ids()
         self.view.set_data(self._ctx.get("sheet_w") or 2800, self._ctx.get("sheet_h") or 2070, self.sheet_loops.get(i, []),
-                           self.sheet_paths.get(i, []), keep_view=True)
+                           self.sheet_paths.get(i, []), keep_view=True, machine=self._cur_machine())
         self.view.select_ids([x for x in sel])
         self._fill_paths()
 
@@ -699,16 +825,24 @@ class CamTab(QWidget):
             w.append("Этот тип фрезы пока не рабочий: траектория строится как для прямой.")
         if w and QMessageBox.question(self, "Проверьте фрезу", "\n".join(w) + "\n\nВы уверены?") != QMessageBox.Yes:
             return
+        kinds = {self.view.loops[k].kind for k in ids}
+        dop = "drill" if kinds == {"drill"} else "pocket" if kinds == {"pocket"} else "cut"
+        md = MakeDialog(len(ids), tool, {k: v for k, v in getattr(self, "_last_make", {}).items() if k != "op"}, self, dop)
+        if md.exec() != QDialog.Accepted:
+            return
+        mk = md.values()
+        self._last_make = mk
+        cl = {"conv": False, "climb": True}.get(mk["climb"], tool.clockwise)
         i = self._cur_sheet()
         lst = self.sheet_paths.setdefault(i, [])
         have = {p.loop.id for p in lst}
         made = skipped = 0
         loops = {l.id: l for l in self.sheet_loops.get(i, [])}
-        order = sorted(ids, key=lambda k: (0 if loops[k].kind == "inner" else 1, -loops[k].bbox[3], loops[k].bbox[0]))   # отверстия, затем контуры сверху вниз
+        order = sorted(ids, key=lambda k: ({"drill": 0, "pocket": 1, "inner": 2}.get(loops[k].kind, 3), -loops[k].bbox[3], loops[k].bbox[0]))   # отверстия, затем контуры сверху вниз
         for k in order:
             if k in have:
                 continue
-            p = default_path(loops[k], tool, th, climb=tool.clockwise)
+            p = default_path(loops[k], tool, th, climb=cl, op=mk["op"], side=mk["side"], depth=mk["depth"])
             if p.contour() is None:
                 skipped += 1
                 continue
@@ -718,6 +852,9 @@ class CamTab(QWidget):
         msg = f"Создано траекторий: {made}."
         if skipped:
             msg += f" Не создано {skipped}: фреза Ø{tool.diameter:g} не помещается в контур."
+        n_open = getattr(self.sheet_loops.get(i), "skipped_open", 0)
+        if n_open:
+            msg += f" Незамкнутых линий (пазы) пропущено: {n_open}."
         self.lb_sel.setText(msg)
 
     def _edit_path(self):
@@ -737,12 +874,18 @@ class CamTab(QWidget):
             del lst[r]
             self._refresh_view()
 
-    def _start_picked(self, k: int, vertex: int):
+    def _start_mode(self, on: bool):
+        self.view.set_mode("start" if on else "select")
+        if on:
+            self.view.setFocus()
+            self.lb_sel.setText("Точка врезания: кликните на векторе нужной траектории (G — выключить, Esc — выход).")
+
+    def _start_picked(self, k: int, x: float, y: float):
         lst = self.sheet_paths.get(self._cur_sheet(), [])
         if 0 <= k < len(lst):
-            lst[k].start = vertex
+            lst[k].start_xy = (x, y)
             self._refresh_view()
-            self.lb_sel.setText(f"Точка врезания траектории {k + 1} перенесена.")
+            self.lb_sel.setText(f"Точка врезания траектории {k + 1} задана вручную ({x:.1f}; {y:.1f}).")
 
     def _save_program(self):
         from PySide6.QtWidgets import QFileDialog
@@ -781,3 +924,53 @@ class CamTab(QWidget):
         with open(fn, "w", encoding="ascii", newline="") as fh:
             fh.write(text)
         QMessageBox.information(self, "Программа", f"Сохранено: {fn}" + ("\n\n" + "\n".join(warns) if warns else ""))
+
+
+class CamTab(QWidget):
+    """Вкладка «ЧПУ»: по странице на каждый станок (своя ориентация, свой список фрез, все листы раскроя)."""
+    back_requested = Signal()
+    machines_requested = Signal()
+
+    def __init__(self, get_context, parent=None):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QTabWidget
+        self.get_context = get_context
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.currentChanged.connect(self._tab_changed)
+        lay.addWidget(self.tabs)
+        self._names: list[str] = []
+
+    def refresh(self):
+        from PySide6.QtCore import QSettings
+        ms = load_machines()
+        names = [m.name for m in ms]
+        if names != self._names:
+            cur = self.tabs.tabText(self.tabs.currentIndex()) if self.tabs.count() else str(
+                QSettings("CatNesting", "CatNesting").value("machine_current", "") or "")
+            self.tabs.blockSignals(True)
+            for k in reversed(range(self.tabs.count())):
+                w = self.tabs.widget(k)
+                self.tabs.removeTab(k)
+                w.deleteLater()
+            for m in ms:
+                pg = MachinePage(self.get_context, m.name)
+                pg.machines_requested.connect(self.machines_requested.emit)
+                self.tabs.addTab(pg, m.name)
+            self._names = names
+            if cur in names:
+                self.tabs.setCurrentIndex(names.index(cur))
+            self.tabs.blockSignals(False)
+        pg = self.tabs.currentWidget()
+        if pg is not None:
+            pg.refresh()
+
+    def _tab_changed(self, i: int):
+        from PySide6.QtCore import QSettings
+        if i >= 0:
+            QSettings("CatNesting", "CatNesting").setValue("machine_current", self.tabs.tabText(i))
+            pg = self.tabs.widget(i)
+            if pg is not None:
+                pg.refresh()

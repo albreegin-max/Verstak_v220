@@ -36,3 +36,15 @@ def test_machine_xy():
     assert Machine(origin="c").to_machine_xy(1400, 1035, 2800, 2070) == (0, 0)
     x, y = Machine(orientation="v").to_machine_xy(100, 50, 2800, 2070)
     assert (x, y) == (2070 - 50, 100)
+
+
+def test_table_geometry():
+    r, o, (ex, ey) = Machine(table_x=3000, table_y=1500).table_geometry(2800, 2070)
+    assert r == (0, 0, 3000, 1500) and o == (0, 0) and ex == (1, 0) and ey == (0, 1)
+    m = Machine(orientation="v", table_x=2100, table_y=2800)
+    r, o, (ex, ey) = m.table_geometry(2800, 2070)
+    assert o == (0, 2070)                       # начало станка = левый верхний угол листа
+    assert m.to_machine_xy(*o, 2800, 2070) == (0, 0)
+    assert ex == (0, -1) and ey == (1, 0)       # станочный X идёт вниз по листу, Y — вправо
+    r, o, _ = Machine(origin="tr", table_x=3000, table_y=2200).table_geometry(2800, 2070)
+    assert o == (2800, 2070) and r[2] == 2800 and r[3] == 2070

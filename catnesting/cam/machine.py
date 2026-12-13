@@ -40,6 +40,9 @@ class Machine:
             m.z_ref = "material"
         return m
 
+    def table_geometry(self, sheet_w: float, sheet_h: float):
+        return _table_geometry(self, sheet_w, sheet_h)
+
     def to_machine_xy(self, x: float, y: float, sheet_w: float, sheet_h: float) -> tuple[float, float]:
         """Координаты точки листа (начало слева-внизу, X вдоль длины листа) → координаты станка с учётом ориентации стола и начала отсчёта.
         Лист кладётся по горизонтальному столу длинной стороной вдоль X; при вертикальной ориентации оси меняются местами
@@ -53,6 +56,34 @@ class Machine:
         if self.origin == "c":
             x, y = x - sheet_w / 2, y - sheet_h / 2
         return x, y
+
+
+def _table_geometry(m: "Machine", W: float, H: float):
+    """Рабочее поле станка и его начало координат в координатах листа (начало слева-внизу, X вдоль длины листа).
+    -> (x0, y0, x1, y1), (ox, oy), (ex, ey) — единичные направления осей станка X и Y."""
+    v = m.orientation == "v"
+    Wr, Hr = (H, W) if v else (W, H)
+    TX, TY = m.table_x, m.table_y
+    o = m.origin
+    if o == "c":
+        rx0, rx1, ry0, ry1 = Wr / 2 - TX / 2, Wr / 2 + TX / 2, Hr / 2 - TY / 2, Hr / 2 + TY / 2
+        org, dx, dy = (Wr / 2, Hr / 2), 1, 1
+    else:
+        right, top = o in ("br", "tr"), o in ("tl", "tr")
+        rx0, rx1 = (Wr - TX, Wr) if right else (0, TX)
+        ry0, ry1 = (Hr - TY, Hr) if top else (0, TY)
+        org = (Wr if right else 0, Hr if top else 0)
+        dx, dy = (-1 if right else 1), (-1 if top else 1)
+
+    def back(x, y):
+        return (y, H - x) if v else (x, y)
+
+    pts = [back(rx0, ry0), back(rx1, ry0), back(rx1, ry1), back(rx0, ry1)]
+    xs, ys = [q[0] for q in pts], [q[1] for q in pts]
+    ox, oy = back(*org)
+    ex = tuple(a - b for a, b in zip(back(org[0] + dx, org[1]), (ox, oy)))
+    ey = tuple(a - b for a, b in zip(back(org[0], org[1] + dy), (ox, oy)))
+    return (min(xs), min(ys), max(xs), max(ys)), (ox, oy), (ex, ey)
 
 
 def presets_dir() -> str:

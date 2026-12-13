@@ -8,12 +8,15 @@ from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPolygon
 from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem,
                                QGraphicsView)
 
-from ..cam.paths import PLUNGE_SYMBOL, CamPath, Loop, nearest_vertex
+from ..cam.paths import PLUNGE_SYMBOL, CamPath, Loop, project_to_loop
 
 COL_OUTER = QColor(120, 190, 255)
 COL_INNER = QColor(255, 160, 90)
 COL_SEL = QColor(139, 224, 74)
 COL_DONE = QColor(110, 118, 130)
+COL_DRILL = QColor(230, 110, 230)
+COL_POCKET = QColor(240, 215, 80)
+KIND_COLOR = {"outer": COL_OUTER, "inner": COL_INNER, "drill": COL_DRILL, "pocket": COL_POCKET}
 
 
 def _poly_path(pts) -> QPainterPath:
@@ -36,7 +39,7 @@ class LoopItem(QGraphicsPathItem):
         self.restyle()
 
     def restyle(self):
-        base = COL_OUTER if self.loop.kind == "outer" else COL_INNER
+        base = KIND_COLOR.get(self.loop.kind, COL_OUTER)
         if self.isSelected():
             pen = QPen(COL_SEL, 0)
             pen.setCosmetic(True)
@@ -65,12 +68,16 @@ class LoopItem(QGraphicsPathItem):
 
 class PathView(QGraphicsView):
     selection_changed = Signal(list)           # id выбранных контуров
-    start_picked = Signal(int, int)            # номер траектории (в списке), индекс вершины
+    start_picked = Signal(int, float, float)   # номер траектории (в списке), точка на линии контура
+    toggle_start = Signal()                    # горячая клавиша G
     path_clicked = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.sc = QGraphicsScene(self)
+        self.hidden_layers: set = set()
+        self.select_mode = "one"
+        self._expanding = False
         self.setScene(self.sc)
         self.setRenderHint(QPainter.Antialiasing)
         self.setDragMode(QGraphicsView.RubberBandDrag)
@@ -84,55 +91,177 @@ class PathView(QGraphicsView):
         self.paths: list[CamPath] = []
         self.sheet_w = 2800.0
         self.sheet_h = 2070.0
-        self.show_kind = {"outer": True, "inner": True}
+        self.show_kind = {"outer": True, "inner": True, "drill": True, "pocket": True}
+        self.machine = None
+        self.ghost = None
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setMouseTracking(True)
         self._pan = None
         self._fitted = False
         self.sc.selectionChanged.connect(self._sel)
 
     # ------------------------------------------------------------------ данные
-    def set_data(self, w: float, h: float, loops: list[Loop], paths: list[CamPath], keep_view: bool = False):
+    def set_data(self, w: float, h: float, loops: list[Loop], paths: list[CamPath], keep_view: bool = False, machine=None):
         self.sc.blockSignals(True)
         self.sc.clear()
         self.sc.blockSignals(False)
         self.sheet_w, self.sheet_h = w, h
+        self.machine = machine
+        self.ghost = None
         self.items_by_id.clear()
         self.loops = {l.id: l for l in loops}
         self.paths = paths
+        self.fit_rect = QRectF(-20, -20, w + 40, h + 40)
+        if machine is not None:
+            self._draw_table(machine, w, h)
         r = QGraphicsRectItem(0, 0, w, h)
         r.setBrush(QBrush(QColor(236, 231, 220)))
         r.setPen(QPen(QColor(90, 90, 90), 0))
         r.setZValue(-10)
         self.sc.addItem(r)
+        self._draw_bodies(loops)
         used = {p.loop.id for p in paths}
         for l in loops:
             it = LoopItem(l)
             it.setZValue(5)
             it.done = l.id in used
-            it.setVisible(self.show_kind.get(l.kind, True))
+            it.setVisible(self._vis(l))
             it.restyle()
             self.sc.addItem(it)
             self.items_by_id[l.id] = it
         self._draw_paths()
-        self.sc.setSceneRect(QRectF(-80, -80, w + 160, h + 160))
-        if not keep_view or not self._fitted:
+        self.sc.setSceneRect(self.fit_rect.adjusted(-200, -200, 200, 200))
+        orient = getattr(machine, "orientation", "h")
+        if not keep_view or not self._fitted or orient != getattr(self, "_fit_orient", orient):
             self.fit()
 
+    def _draw_table(self, m, w: float, h: float):
+        """Всё рабочее поле станка (не только лист) и начало координат с осями X и Y."""
+        (x0, y0, x1, y1), (ox, oy), (ex, ey) = m.table_geometry(w, h)
+        t = QGraphicsRectItem(x0, y0, x1 - x0, y1 - y0)
+        t.setBrush(QBrush(QColor(42, 46, 56)))
+        pen = QPen(QColor(120, 130, 150), 0, Qt.DashLine)
+        pen.setCosmetic(True)
+        pen.setWidthF(1.4)
+        t.setPen(pen)
+        t.setZValue(-20)
+        t.setAcceptedMouseButtons(Qt.NoButton)
+        self.sc.addItem(t)
+        L = max(120.0, min(x1 - x0, y1 - y0) * 0.08)
+        for (dx, dy), col, name in ((ex, QColor(235, 90, 80), "X"), (ey, QColor(90, 210, 110), "Y")):
+            ln = self.sc.addLine(ox, oy, ox + dx * L, oy + dy * L, QPen(col, 0))
+            pen = ln.pen()
+            pen.setCosmetic(True)
+            pen.setWidthF(3)
+            ln.setPen(pen)
+            ln.setZValue(8)
+            lb = QGraphicsSimpleTextItem(name)
+            lb.setBrush(QBrush(col))
+            lb.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+            lb.setPos(ox + dx * L * 1.05, oy + dy * L * 1.05)
+            lb.setZValue(8)
+            self.sc.addItem(lb)
+        o = self.sc.addEllipse(ox - 9, oy - 9, 18, 18, QPen(QColor(255, 255, 255), 0), QBrush(QColor(255, 255, 255, 60)))
+        o.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        o.setPos(0, 0)
+        o.setPos(ox, oy)
+        o.setRect(-9, -9, 18, 18)
+        o.setZValue(8)
+        tx = QGraphicsSimpleTextItem(f"{m.name}: ноль станка")
+        tx.setBrush(QBrush(QColor(200, 205, 215)))
+        tx.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        tx.setPos(x0 + 6, y1 - 4)
+        tx.setZValue(8)
+        self.sc.addItem(tx)
+        self.fit_rect = QRectF(min(x0, 0) - 40, min(y0, 0) - 40, max(x1, w) - min(x0, 0) + 80, max(y1, h) - min(y0, 0) + 80)
+
+    def _marker(self, x: float, y: float, ghost: bool = False, label: str = ""):
+        """Точка врезания: крупное кольцо с крестом, не зависит от масштаба."""
+        col = QColor(255, 70, 70) if not ghost else QColor(255, 220, 60)
+        ring = self.sc.addEllipse(-11, -11, 22, 22, QPen(col, 3), QBrush(QColor(255, 255, 255, 200 if not ghost else 90)))
+        ring.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        ring.setPos(x, y)
+        ring.setZValue(20)
+        ring.setAcceptedMouseButtons(Qt.NoButton)
+        cross = QPainterPath()
+        cross.moveTo(-16, 0)
+        cross.lineTo(16, 0)
+        cross.moveTo(0, -16)
+        cross.lineTo(0, 16)
+        ci = QGraphicsPathItem(cross, ring)
+        ci.setPen(QPen(col, 2))
+        if label:
+            t = QGraphicsSimpleTextItem(label, ring)
+            t.setBrush(QBrush(QColor(255, 255, 255)))
+            t.setPos(14, -26)
+        return ring
+
+    def _draw_bodies(self, loops):
+        """Штриховка «тела» детали: внешний контур минус сквозные отверстия; не сквозные пазы/сверловки — точечная заливка поверх."""
+        body = QPainterPath()
+        body.setFillRule(Qt.OddEvenFill)
+        blind = QPainterPath()
+        blind.setFillRule(Qt.WindingFill)
+        for l in loops:
+            if l.kind in ("outer", "inner"):
+                body.addPath(_poly_path(l.pts))
+            else:
+                blind.addPath(_poly_path(l.pts))
+        it = QGraphicsPathItem(body)
+        it.setBrush(QBrush(QColor(196, 120, 70, 150), Qt.BDiagPattern))
+        it.setPen(QPen(Qt.NoPen))
+        it.setZValue(-5)
+        self.sc.addItem(it)
+        if not blind.isEmpty():
+            b = QGraphicsPathItem(blind)
+            b.setBrush(QBrush(QColor(60, 110, 200, 200), Qt.CrossPattern))
+            b.setPen(QPen(Qt.NoPen))
+            b.setZValue(-4)
+            self.sc.addItem(b)
+
+    def _base_transform(self):
+        """Вид «как у станка»: горизонтальный — X вправо, Y вверх; вертикальный — лист повёрнут так, что X станка вправо, Y станка вверх."""
+        from PySide6.QtGui import QTransform
+        if getattr(getattr(self, "machine", None), "orientation", "h") == "v":
+            return QTransform(0, -1, -1, 0, 0, 0)       # ось X листа — вверх, ось Y листа — влево
+        return QTransform(1, 0, 0, -1, 0, 0)
+
     def fit(self):
-        self.resetTransform()
-        self.scale(1, -1)
-        self.fitInView(QRectF(-20, -20, self.sheet_w + 40, self.sheet_h + 40), Qt.KeepAspectRatio)
-        # fitInView сбрасывает знак Y — вернём переворот осей (Y вверх)
-        if self.transform().m22() > 0:
-            self.scale(1, -1)
+        base = self._base_transform()
+        self.setTransform(base)
+        r = getattr(self, "fit_rect", QRectF(-20, -20, self.sheet_w + 40, self.sheet_h + 40))
+        rr = base.mapRect(r)
+        vw, vh = max(1, int(self.viewport().width()) - 8), max(1, int(self.viewport().height()) - 8)
+        f = min(vw / max(float(rr.width()), 1e-6), vh / max(float(rr.height()), 1e-6))
+        self.scale(f, f)
+        self.centerOn(r.center())
         self._fitted = True
+        self._fit_orient = getattr(getattr(self, "machine", None), "orientation", "h")
+
+    def _vis(self, l) -> bool:
+        return self.show_kind.get(l.kind, True) and l.layer not in self.hidden_layers
+
+    def _apply_visibility(self):
+        for it in self.items_by_id.values():
+            on = self._vis(it.loop)
+            it.setVisible(on)
+            if not on:
+                it.setSelected(False)
 
     def set_kind_visible(self, kind: str, on: bool):
         self.show_kind[kind] = on
-        for it in self.items_by_id.values():
-            if it.loop.kind == kind:
-                it.setVisible(on)
-                if not on:
-                    it.setSelected(False)
+        self._apply_visibility()
+
+    def set_layer_visible(self, layer: str, on: bool):
+        (self.hidden_layers.discard if on else self.hidden_layers.add)(layer)
+        self._apply_visibility()
+
+    def set_select_mode(self, mode: str):
+        """'one' — один вектор; 'part' — вся деталь (внешний контур со всеми внутренними)."""
+        self.select_mode = mode
+
+    def select_layer(self, layer: str):
+        self.select_ids([i for i, it in self.items_by_id.items() if it.loop.layer == layer and it.isVisible()])
 
     def selected_ids(self) -> list[int]:
         return [i for i, it in self.items_by_id.items() if it.isSelected()]
@@ -147,18 +276,67 @@ class PathView(QGraphicsView):
         self.selection_changed.emit(self.selected_ids())
 
     def _sel(self):
+        if self.select_mode == "part" and not self._expanding:
+            parts = {it.loop.part for it in self.items_by_id.values() if it.isSelected() and it.loop.part >= 0}
+            if parts:
+                self._expanding = True
+                self.sc.blockSignals(True)
+                for it in self.items_by_id.values():
+                    if it.loop.part in parts and it.isVisible():
+                        it.setSelected(True)
+                self.sc.blockSignals(False)
+                self._expanding = False
         for it in self.items_by_id.values():
             it.restyle()
         self.selection_changed.emit(self.selected_ids())
 
     # ------------------------------------------------------------------ траектории
+    @staticmethod
+    def _chevrons(out: QPainterPath, ring, step: float, hl: float):
+        """Скобки «›» вдоль замкнутой ломаной через каждые step мм; остриё смотрит по ходу реза."""
+        n = len(ring)
+        if n < 2:
+            return
+        pts = [(float(x), float(y)) for x, y in ring] + [(float(ring[0][0]), float(ring[0][1]))]
+        total = sum(math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(n))
+        if total < 1e-6:
+            return
+        cnt = max(1, int(total // step))
+        gap = total / cnt
+        nxt = gap / 2.0
+        run = 0.0
+        for i in range(n):
+            (ax, ay), (bx, by) = pts[i], pts[i + 1]
+            L = math.hypot(bx - ax, by - ay)
+            if L < 1e-9:
+                continue
+            ux, uy = (bx - ax) / L, (by - ay) / L
+            while nxt <= run + L + 1e-9:
+                t = nxt - run
+                px, py = ax + ux * t, ay + uy * t
+                # остриё впереди, «крылья» назад и в стороны (угол ≈ 45°)
+                for sg in (1, -1):
+                    wx = px - ux * hl + (-uy) * sg * hl
+                    wy = py - uy * hl + ux * sg * hl
+                    if sg == 1:
+                        out.moveTo(wx, wy)
+                        out.lineTo(px, py)
+                    else:
+                        out.lineTo(wx, wy)
+                nxt += gap
+            run += L
+
     def _draw_paths(self):
+        col = QColor(95, 140, 170)                                # все траектории — один спокойный серо-голубой
+        ink = QColor(28, 30, 36)                                  # стрелки направления — почти чёрные
         for k, p in enumerate(self.paths):
             q = p.contour()
             if q is None:
                 continue
-            col = QColor.fromHsv((k * 47) % 360, 170, 235)
-            path = _poly_path(q)
+            rings = p.contours() or [q]
+            path = QPainterPath()
+            for r in rings:
+                path.addPath(_poly_path(r))
             swath = QGraphicsPathItem(path)                       # пятно контакта фрезы: полоса шириной в диаметр
             pen = QPen(QColor(col.red(), col.green(), col.blue(), 70), p.tool.diameter)
             pen.setJoinStyle(Qt.RoundJoin)
@@ -176,24 +354,28 @@ class PathView(QGraphicsView):
             line.setZValue(3)
             line.setAcceptedMouseButtons(Qt.NoButton)
             self.sc.addItem(line)
-            # стрелка направления у точки врезания
+            # направление реза: треугольные скобки «›» вдоль всей траектории с шагом ~15 мм
+            ch = QPainterPath()
+            hl = min(4.0, max(2.0, p.tool.diameter * 0.4))
+            for r in rings:
+                self._chevrons(ch, r, 15.0, hl)
+            arrows = QGraphicsPathItem(ch)
+            ap = QPen(ink, 0)
+            ap.setCosmetic(True)
+            ap.setWidthF(1.3)
+            ap.setJoinStyle(Qt.MiterJoin)
+            arrows.setPen(ap)
+            arrows.setBrush(Qt.NoBrush)
+            arrows.setZValue(4)
+            arrows.setAcceptedMouseButtons(Qt.NoButton)
+            self.sc.addItem(arrows)
             x0, y0 = float(q[0][0]), float(q[0][1])
-            x1, y1 = float(q[1][0]), float(q[1][1])
-            ang = math.atan2(y1 - y0, x1 - x0)
-            sz = max(8.0, p.tool.diameter * 1.4)
-            tri = QPolygonF([QPointF(x0 + sz * math.cos(ang), y0 + sz * math.sin(ang)),
-                             QPointF(x0 + 0.5 * sz * math.cos(ang + 2.5), y0 + 0.5 * sz * math.sin(ang + 2.5)),
-                             QPointF(x0 + 0.5 * sz * math.cos(ang - 2.5), y0 + 0.5 * sz * math.sin(ang - 2.5))])
-            from PySide6.QtWidgets import QGraphicsPolygonItem
-            arrow = QGraphicsPolygonItem(tri)
-            arrow.setBrush(QBrush(col))
-            arrow.setPen(QPen(Qt.NoPen))
-            arrow.setZValue(4)
-            arrow.setAcceptedMouseButtons(Qt.NoButton)
-            self.sc.addItem(arrow)
-            dot = self.sc.addEllipse(x0 - sz * 0.3, y0 - sz * 0.3, sz * 0.6, sz * 0.6, QPen(Qt.NoPen), QBrush(QColor(255, 255, 255)))
+            rd = max(1.2, p.tool.diameter * 0.2)
+            dot = self.sc.addEllipse(x0 - rd, y0 - rd, 2 * rd, 2 * rd, QPen(ink, 0), QBrush(QColor(255, 255, 255)))
             dot.setZValue(4)
             dot.setAcceptedMouseButtons(Qt.NoButton)
+            if p.start_xy is not None:
+                self._marker(float(p.start_xy[0]), float(p.start_xy[1]), label=f"старт {k + 1}")
             # номер + значок врезания (не масштабируется вместе с видом)
             t = QGraphicsSimpleTextItem(f"{k + 1} {PLUNGE_SYMBOL.get(p.plunge, '')}")
             t.setBrush(QBrush(QColor(20, 20, 20)))
@@ -215,19 +397,48 @@ class PathView(QGraphicsView):
             return
         if self.mode == "start" and e.button() == Qt.LeftButton:
             sp = self.mapToScene(e.position().toPoint())
-            best = None
-            for k, p in enumerate(self.paths):
-                lp = p.loop
-                i = nearest_vertex(lp, sp.x(), sp.y())
-                d = math.hypot(float(lp.pts[i][0]) - sp.x(), float(lp.pts[i][1]) - sp.y())
-                if best is None or d < best[0]:
-                    best = (d, k, i)
-            if best is not None:
-                self.start_picked.emit(best[1], best[2])
+            b = self._nearest_path_point(sp.x(), sp.y())
+            if b is not None:
+                self.start_picked.emit(b[1], b[2], b[3])
             return
         super().mousePressEvent(e)
 
+    def _nearest_path_point(self, x: float, y: float):
+        best = None
+        for k, p in enumerate(self.paths):
+            if p.op == "drill" and p.center_drill:
+                continue
+            px, py, d = project_to_loop(p.loop.pts, x, y)
+            if best is None or d < best[0]:
+                best = (d, k, px, py)
+        return best
+
+    def set_mode(self, mode: str):
+        self.mode = mode
+        self.setDragMode(QGraphicsView.NoDrag if mode == "start" else QGraphicsView.RubberBandDrag)
+        self.setCursor(Qt.CrossCursor if mode == "start" else Qt.ArrowCursor)
+        if mode != "start" and self.ghost is not None:
+            self.sc.removeItem(self.ghost)
+            self.ghost = None
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_G:                       # горячая клавиша: ставить точку врезания
+            self.toggle_start.emit()
+            return
+        if e.key() == Qt.Key_Escape and self.mode == "start":
+            self.toggle_start.emit()
+            return
+        super().keyPressEvent(e)
+
     def mouseMoveEvent(self, e):
+        if self.mode == "start" and self._pan is None:
+            sp = self.mapToScene(e.position().toPoint())
+            b = self._nearest_path_point(sp.x(), sp.y())
+            if b is not None:
+                if self.ghost is None:
+                    self.ghost = self._marker(b[2], b[3], ghost=True)
+                else:
+                    self.ghost.setPos(b[2], b[3])
         if self._pan is not None:
             d = e.position().toPoint() - self._pan
             self._pan = e.position().toPoint()

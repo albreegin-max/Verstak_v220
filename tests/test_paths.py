@@ -69,3 +69,51 @@ def test_program_and_machine():
     text, w = paths_program(ps, post, "t", 2000, 1200, Machine(origin="tr"))
     assert "G1" in text or "G01" in text
     assert text.count("M6") + text.count("M06") + text.count("T2") >= 1
+
+
+def test_ops_drill_pocket_start():
+    from catnesting.cam.paths import _insert_start
+    circle = np.array([[50 + 10 * np.cos(a), 50 + 10 * np.sin(a)] for a in np.linspace(0, 2 * np.pi, 49)[:-1]])
+    hole = Loop(0, 0, "drill", circle, "d", "Z_20_8", 8.0, 20.0)
+    t8 = Tool(diameter=8, step_over=6)
+    p = default_path(hole, t8, 16.0)
+    assert p.op == "drill" and p.depth == 8.0 and not p.center_drill and p.contour() is not None
+    t20 = Tool(diameter=20)
+    c = default_path(hole, t20, 16.0)
+    assert c.center_drill and c.contours() == [] and c.contour() is not None
+    sq = Loop(1, 0, "pocket", np.array([[0, 0], [100, 0], [100, 60], [0, 60]], float), "p", "NZ_5", 5.0)
+    pk = default_path(sq, t8, 16.0)
+    cs = pk.contours()
+    assert pk.op == "pocket" and len(cs) >= 3 and abs(cs[0][:, 0].max() - 96) < 1e-6
+    ring = np.array([[0, 0], [10, 0], [10, 10], [0, 10]], float)
+    q = _insert_start(ring, (5, -0.5))
+    assert len(q) == 5 and abs(q[0][0] - 5) < 1e-9 and abs(q[0][1]) < 1e-9
+    post = Post.from_file(sorted(glob.glob(os.path.join(ROOT, "catnesting", "cam", "posts", "*.con")))[0])
+    text, w = paths_program([p, c, pk], post, "t", 2000, 1000, Machine())
+    assert "G" in text and not [x for x in w if "пропущена" in x]
+
+
+def test_blind_drills_are_extracted():
+    from catnesting.core.layers import parse_layer  # noqa: F401
+    f = [x for x in glob.glob("/mnt/user-data/attachments/*/*1_1.DXF")] or [x for x in glob.glob(os.path.join(ROOT, "samples", "*.dxf"))]
+    pr = Project()
+    pr.add_raw(read_drawing(f[0]))
+    gs = [g for _, g in pr.entries()]
+    sh = nest(gs, SheetSettings(width=2000, height=1200, margin=10, gap=6, variants=1, bbox_check=False))[0].sheets[0]
+    n_drills = sum(len(getattr(p.part, "drills", [])) for p in sh.placed)
+    loops = extract_loops(sh, 0)
+    assert len([l for l in loops if l.kind in ("drill", "pocket")]) + loops.skipped_open == n_drills
+
+
+def test_loops_know_their_part():
+    f = [x for x in glob.glob("/mnt/user-data/attachments/*/*1_1.DXF")] or [x for x in glob.glob(os.path.join(ROOT, "samples", "*.dxf"))]
+    pr = Project()
+    pr.add_raw(read_drawing(f[0]))
+    gs = [g for _, g in pr.entries()]
+    sh = nest(gs, SheetSettings(width=2000, height=1200, margin=10, gap=6, variants=1, bbox_check=False))[0].sheets[0]
+    loops = extract_loops(sh, 0)
+    assert all(l.part >= 0 for l in loops)
+    assert {l.part for l in loops} == set(range(len(sh.placed)))
+    # у каждой детали ровно один внешний контур
+    for k in range(len(sh.placed)):
+        assert sum(1 for l in loops if l.part == k and l.kind == "outer") == 1

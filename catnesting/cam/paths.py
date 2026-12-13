@@ -10,9 +10,11 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ..core.layers import parse_layer
 from ..export.writers import sheet_loops
 from .post import Post, ToolInfo
-from .toolpath import CamSettings, _area, _closest_rotate, contour_moves, loop_points, offset_loop
+from .post import Move
+from .toolpath import CamSettings, _area, _closest_rotate, contour_moves, loop_points, offset_loop, passes
 from .tools import Tool
 
 PLUNGE_SYMBOL = {"direct": "↓", "ramp": "⟋", "helix": "◎"}
@@ -24,34 +26,66 @@ SIDES = {"auto": "Авто (снаружи детали / внутри отве�
 class Loop:
     id: int
     sheet: int
-    kind: str                 # outer | inner
+    kind: str                 # outer | inner | drill (сверловка Z_D_H) | pocket (паз/выборка NZ_H)
     pts: np.ndarray           # (N, 2) замкнутый контур в координатах листа
     name: str = ""
+    layer: str = ""           # исходный слой (Z_8_12, NZ_8, CUT_OUTER…)
+    depth: float = 0.0        # глубина из имени слоя (0 — не задана / насквозь)
+    diameter: float = 0.0     # диаметр отверстия (из слоя или по контуру)
+    part: int = -1            # номер детали на листе (для выбора «вся деталь»)
 
     @property
     def area(self) -> float:
         return abs(_area(self.pts))
 
     @property
+    def size(self) -> float:
+        """Эквивалентный диаметр по площади."""
+        return self.diameter or math.sqrt(4 * self.area / math.pi)
+
+    @property
+    def center(self):
+        return (float(self.pts[:, 0].mean()), float(self.pts[:, 1].mean()))
+
+    @property
     def bbox(self):
         return (float(self.pts[:, 0].min()), float(self.pts[:, 1].min()), float(self.pts[:, 0].max()), float(self.pts[:, 1].max()))
 
 
+class LoopList(list):
+    skipped_open = 0            # открытые линии (пазы линией) пока не обрабатываются
+
+
 def extract_loops(sheet, sheet_index: int, flat_tol: float = 0.02) -> list[Loop]:
-    """Все контуры деталей листа: внешние и отверстия. Имена — по детали (как в раскладке)."""
-    out: list[Loop] = []
+    """Все контуры листа: внешние, отверстия, а также сверловка и пазы неполной глубины со слоёв БАЗИС (Z_D_H, NZ_H)."""
+    out = LoopList()
     items = sheet_loops(sheet)
     names = []
+    owners = []
     for k, p in enumerate(sheet.placed):
         nm = getattr(getattr(p, "group", None), "name", "") or f"Деталь {k + 1}"
         names.append(nm)
         names += [nm] * len(p.part.holes)
+        owners += [k] * (1 + len(p.part.holes))
     # sheet_loops отдаёт для каждой детали сначала внешний контур, затем отверстия — имена идут в том же порядке
     for i, (layer, segs) in enumerate(items):
         pts = loop_points(segs, flat_tol)
         if len(pts) < 3:
             continue
-        out.append(Loop(len(out), sheet_index, "outer" if layer == "CUT_OUTER" else "inner", pts, names[i] if i < len(names) else ""))
+        out.append(Loop(len(out), sheet_index, "outer" if layer == "CUT_OUTER" else "inner", pts,
+                        names[i] if i < len(names) else "", layer, part=owners[i] if i < len(owners) else -1))
+    for k, p in enumerate(sheet.placed):
+        nm = getattr(getattr(p, "group", None), "name", "") or f"Деталь {k + 1}"
+        for segs, closed, layer in getattr(p.part, "drills", []):
+            if not closed:
+                out.skipped_open += 1
+                continue
+            pts = loop_points([sg.transformed(p.matrix) for sg in segs], flat_tol)
+            if len(pts) < 3:
+                continue
+            op = parse_layer(layer)
+            kind = "drill" if op.kind == "drill" else "pocket"
+            out.append(Loop(len(out), sheet_index, kind, pts, nm, layer, op.depth, op.diameter, k))
     return out
 
 
@@ -64,21 +98,48 @@ def sheet_signature(sheet) -> str:
     return "|".join(parts)
 
 
+OPS = {"cut": "Вдоль линии", "pocket": "Выборка (площадь)", "drill": "Сверление"}
+
+
+def _insert_start(q: np.ndarray, pt) -> np.ndarray:
+    """Добавляет в замкнутую ломаную q точку, ближайшую к pt (проекция на отрезок), и начинает обход с неё."""
+    n = len(q)
+    best = (1e18, 0, 0.0)
+    for i in range(n):
+        a, b = q[i], q[(i + 1) % n]
+        d = b - a
+        L2 = float(d @ d)
+        t = 0.0 if L2 < 1e-12 else max(0.0, min(1.0, float((np.asarray(pt) - a) @ d) / L2))
+        c = a + d * t
+        dist = float(np.hypot(*(c - np.asarray(pt))))
+        if dist < best[0]:
+            best = (dist, i, t)
+    _, i, t = best
+    if t < 1e-6:
+        return np.roll(q, -i, axis=0)
+    if t > 1 - 1e-6:
+        return np.roll(q, -((i + 1) % n), axis=0)
+    c = q[i] + (q[(i + 1) % n] - q[i]) * t
+    return np.vstack([c, np.roll(q, -(i + 1), axis=0)])
+
+
 @dataclass
 class CamPath:
     loop: Loop
     tool: Tool
     name: str = ""
-    op: str = "cut"                  # cut — рез; (drill, pocket — следующие этапы)
+    op: str = "cut"                  # cut — вдоль линии; pocket — выборка; drill — сверление
     thickness: float = 16.0
     side: str = "auto"
     climb: bool = False
-    start: int = 0                   # индекс вершины контура детали, с которой начинается врезание
+    start: int = 0                   # вершина контура детали, с которой начинается врезание (если start_xy не задана)
     plunge: str = "ramp"
     last_pass: float = 1.0
     feed: float = 0.0                # мм/мин; 0 — как у фрезы
     plunge_feed: float = 0.0
     depth_extra: float = -1.0        # доп. глубина; -1 — как у фрезы
+    depth_value: float = 0.0         # заданная глубина обработки, мм (0 — насквозь: толщина + доп. глубина)
+    start_xy: tuple | None = None    # точка врезания, поставленная вручную на линии контура (координаты листа)
 
     def __post_init__(self):
         if not self.name:
@@ -93,45 +154,105 @@ class CamPath:
 
     @property
     def depth(self) -> float:
-        return self.thickness + self.extra
+        return self.depth_value if self.depth_value > 0 else self.thickness + self.extra
 
     @property
     def real_side(self) -> str:
+        if self.op in ("pocket", "drill"):
+            return "in"
         if self.side != "auto":
             return self.side
         return "out" if self.loop.kind == "outer" else "in"
 
+    @property
+    def center_drill(self) -> bool:
+        """Отверстие по диаметру фрезы сверлится одним врезанием в центре."""
+        d = self.loop.size
+        return self.op == "drill" and self.tool.diameter * 0.95 <= d <= self.tool.diameter * 1.05
+
     def cam_settings(self, arcs: bool = True, home_z: float = 50.0, clearance: float = 5.0) -> CamSettings:
         t = self.tool
+        through = self.depth_value <= 0
         return CamSettings(tool_diameter=t.diameter, tool_number=t.number, tool_desc=t.name, rpm=t.rpm,
                            feed=self.feed or t.feed, plunge_feed=self.plunge_feed or t.plunge_feed,
-                           thickness=self.thickness, overcut=self.extra, max_step=t.step_z, last_pass=self.last_pass,
+                           thickness=self.thickness if through else self.depth_value, overcut=self.extra if through else 0.0,
+                           max_step=t.step_z, last_pass=self.last_pass if self.op == "cut" else 0.0,
                            clearance=clearance, home_z=home_z, arcs=arcs, climb=self.climb,
                            ramp=self.plunge in ("ramp", "helix"), ramp_angle=t.ramp_angle)
 
-    def contour(self, transform=None):
-        """Траектория оси фрезы (замкнутая ломаная) или None, если фреза не помещается. transform(x, y) -> (x, y) — в координаты станка."""
-        pts = self.loop.pts
-        r = self.tool.diameter / 2.0
+    def _orient(self, q, transform, ref):
         s = self.real_side
-        q = pts if s == "on" else offset_loop(pts, r if s == "out" else -r)
-        if q is None:
-            return None
-        start_pt = pts[self.start % len(pts)]
         if transform is not None:
             q = np.array([transform(float(x), float(y)) for x, y in q], float)
-            start_pt = np.array(transform(float(start_pt[0]), float(start_pt[1])), float)
         want_ccw = (s in ("out", "on")) == self.climb
         if (_area(q) > 0) != want_ccw:
             q = q[::-1]
-        return _closest_rotate(q, start_pt)
+        return q
+
+    def contours(self, transform=None) -> list:
+        """Список замкнутых траекторий оси фрезы. cut: одна; pocket: от края к центру; drill: кольцо или пусто (сверление по центру)."""
+        pts = self.loop.pts
+        r = self.tool.diameter / 2.0
+        s = self.real_side
+        if self.op == "drill" and self.center_drill:
+            return []
+        if self.op == "pocket":
+            q = offset_loop(pts, -r)
+            outs = []
+            step = max(self.tool.step_over, 0.1)
+            while q is not None and len(outs) < 400:
+                outs.append(q)
+                q = offset_loop(q, -step)
+            if not outs:
+                return []
+        else:
+            q = pts if s == "on" else offset_loop(pts, r if s == "out" else -r)
+            if q is None:
+                return []
+            outs = [q]
+        res = []
+        tf_start = None
+        sp = np.asarray(self.start_xy, float) if self.start_xy is not None else pts[self.start % len(pts)]
+        sp_t = np.array(transform(float(sp[0]), float(sp[1])), float) if transform is not None else sp
+        ref = sp_t
+        for i, q in enumerate(outs):
+            q = self._orient(q, transform, ref)
+            if i == 0 and self.start_xy is not None:
+                q = _insert_start(q, sp_t)
+            else:
+                q = _closest_rotate(q, ref)
+            ref = q[0]
+            res.append(q)
+        return res
+
+    def contour(self, transform=None):
+        """Первая (внешняя) траектория для показа; None, если фреза не помещается."""
+        c = self.contours(transform)
+        if c:
+            return c[0]
+        if self.op == "drill" and self.center_drill:
+            cx, cy = self.loop.center
+            a = np.linspace(0, 2 * math.pi, 25)[:-1]
+            q = np.column_stack([cx + self.tool.diameter / 2 * np.cos(a), cy + self.tool.diameter / 2 * np.sin(a)])
+            return q if transform is None else np.array([transform(float(x), float(y)) for x, y in q], float)
+        return None
 
     def start_point(self):
+        if self.start_xy is not None:
+            return np.asarray(self.start_xy, float)
+        if self.op == "drill" and self.center_drill:
+            return np.asarray(self.loop.center, float)
         return self.loop.pts[self.start % len(self.loop.pts)]
 
 
-def default_path(loop: Loop, tool: Tool, thickness: float, climb: bool = False, last_pass: float = 1.0) -> CamPath:
-    return CamPath(loop=loop, tool=tool, thickness=thickness, climb=climb, plunge=tool.plunge, last_pass=last_pass)
+def default_path(loop: Loop, tool: Tool, thickness: float, climb: bool = False, last_pass: float = 1.0,
+                 op: str | None = None, side: str = "auto", depth: float = 0.0) -> CamPath:
+    """Траектория по умолчанию: сверловка → сверление, паз → выборка, остальное — рез вдоль линии. Глубина — из слоя, если она там задана."""
+    if op is None:
+        op = {"drill": "drill", "pocket": "pocket"}.get(loop.kind, "cut")
+    dv = depth if depth > 0 else (loop.depth if op in ("drill", "pocket") and 0 < loop.depth < thickness - 0.01 else 0.0)
+    return CamPath(loop=loop, tool=tool, thickness=thickness, climb=climb, plunge=tool.plunge, last_pass=last_pass,
+                   op=op, side=side, depth_value=dv)
 
 
 def path_warnings(p: CamPath) -> list[str]:
@@ -144,9 +265,32 @@ def path_warnings(p: CamPath) -> list[str]:
     return w
 
 
+def project_to_loop(pts: np.ndarray, x: float, y: float):
+    """Ближайшая к (x, y) точка на замкнутом контуре: (px, py, расстояние)."""
+    a = pts
+    b = np.roll(pts, -1, axis=0)
+    d = b - a
+    L2 = np.maximum((d ** 2).sum(axis=1), 1e-12)
+    t = np.clip(((x - a[:, 0]) * d[:, 0] + (y - a[:, 1]) * d[:, 1]) / L2, 0.0, 1.0)
+    c = a + d * t[:, None]
+    dist = np.hypot(c[:, 0] - x, c[:, 1] - y)
+    i = int(np.argmin(dist))
+    return float(c[i][0]), float(c[i][1]), float(dist[i])
+
+
 def nearest_vertex(loop: Loop, x: float, y: float) -> int:
     d = np.hypot(loop.pts[:, 0] - x, loop.pts[:, 1] - y)
     return int(np.argmin(d))
+
+
+def drill_moves(p: CamPath, cs: CamSettings, center) -> list[Move]:
+    """Сверление по центру отверстия с выходом из заготовки на каждом шаге."""
+    mv = [Move("rapid", z=cs.home_z), Move("rapid", x=float(center[0]), y=float(center[1])), Move("rapid", z=cs.clearance)]
+    for z in passes(cs.thickness + cs.overcut, max(cs.max_step, 1.0), 0.0):
+        mv.append(Move("feed", z=z, f=cs.plunge_feed))
+        mv.append(Move("rapid", z=cs.clearance))
+    mv.append(Move("rapid", z=cs.home_z))
+    return mv
 
 
 def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, sheet_h: float, machine=None,
@@ -157,17 +301,23 @@ def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, s
     tf = (lambda x, y: machine.to_machine_xy(x, y, sheet_w, sheet_h)) if machine is not None else None
     last_key = None
     for p in paths:
-        q = p.contour(tf)
-        if q is None:
-            warns.append(f"«{p.name}»: пропущена — фреза не помещается в контур")
-            continue
         cs = p.cam_settings(arcs=post.has_arcs, home_z=home_z, clearance=clearance)
+        if p.op == "drill" and p.center_drill:
+            c = p.loop.center
+            moves = drill_moves(p, cs, tf(*c) if tf else c)
+        else:
+            cl = p.contours(tf)
+            if not cl:
+                warns.append(f"«{p.name}»: пропущена — фреза не помещается в контур")
+                continue
+            moves = []
+            for q in cl:
+                moves += contour_moves([(q, True)], cs)
         key = (p.tool.number, p.tool.name, p.tool.diameter)
         if key != last_key:
             groups.append((ToolInfo(number=cs.tool_number, desc=f"{p.tool.name} D{p.tool.diameter:g}", rpm=cs.rpm, home_z=home_z), []))
             last_key = key
-        groups[-1][1].extend(contour_moves([(q, True)], cs))
-        warns += [f"«{p.name}»: {w}" for w in path_warnings(p)[:0]]
+        groups[-1][1].extend(moves)
     if not groups:
         return "", warns + ["Нет траекторий для записи"]
     th = max((p.thickness for p in paths), default=16.0)
