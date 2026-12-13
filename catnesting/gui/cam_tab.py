@@ -438,7 +438,7 @@ class MachinePage(QWidget):
         b_all.clicked.connect(self._select_all)
         self.btn_start = QPushButton("Точка врезания (G)")
         self.btn_start.setCheckable(True)
-        self.btn_start.setToolTip("Клавиша G: затем кликните на векторе траектории — врезание начнётся в этой точке. Esc — выход.")
+        self.btn_start.setToolTip("Клавиша G: затем кликните на векторе траектории — врезание начнётся в этой точке (по умолчанию липнет только к внешним контурам; Shift — и к внутренним). Esc — выход.")
         b_fit = QPushButton("Показать всё")
         b_fit.clicked.connect(lambda: self.view.fit())
         for b in (b_all, self.btn_start, b_fit):
@@ -588,16 +588,31 @@ class MachinePage(QWidget):
         c = self.get_context() or {}
         th, dia = c.get("thickness", 0) or 0, c.get("diameter", 0) or 0
         self._load_sheets(c)
+        # станок могли изменить в окне «Станки…» — перерисовать поле и повернуть лист вместе с ним
+        import json
+        msig = json.dumps(self._cur_machine().to_dict(), sort_keys=True, default=str) if self._cur_machine() else ""
+        if msig != getattr(self, "_msig", None):
+            self._msig = msig
+            self.view._fitted = False
+            self._sheet_changed()
+        self._machine_changed()
         self.info.setText(f"Материал: <b>{c.get('material', '—')}</b> · толщина плиты: <b>{th:g} мм</b> · "
                           f"диаметр фрезы по раскладке: <b>{dia:g} мм</b>" + ("" if th else
                           " <span style='color:#e0a040'>— толщина не задана (Материалы → Толщина)</span>"))
 
     def _machine_changed(self, *_):
-        i = self.cb_machine.currentIndex()
-        if 0 <= i < len(self.machines):
-            m = self.machines[i]
-            self.lb_machine.setText(f"{ORIENT[m.orientation]}<br>Начало: {ORIGINS[m.origin]} · Z: {Z_REFS[m.z_ref]}<br><i>Вид повёрнут как у станка: X вправо, Y вверх.</i>")
-            self.lb_mname.setText(m.name)
+        m = self._cur_machine()
+        if m is None:
+            return
+        c = getattr(self, "_ctx", None) or {}
+        W, H = c.get("sheet_w") or 0, c.get("sheet_h") or 0
+        txt = (f"{ORIENT[m.orientation]} · поле {m.table_x:g}×{m.table_y:g} мм<br>"
+               f"Начало: {ORIGINS[m.origin]} · Z: {Z_REFS[m.z_ref]}<br><i>Вид повёрнут как у станка: X вправо, Y вверх.</i>")
+        if W and H and not m.sheet_fits(W, H):
+            txt += (f"<br><span style='color:#ff6b5a'><b>⚠ Лист {W:g}×{H:g} не помещается в поле станка</b> "
+                    f"({'повёрнут на 90°' if m.orientation == 'v' else 'не повёрнут'}). Проверьте ориентацию и размеры в «Станки…».</span>")
+        self.lb_machine.setText(txt)
+        self.lb_mname.setText(m.name)
 
     def _fill_tools(self, *_):
         g = self.cb_group.currentText()
@@ -878,7 +893,7 @@ class MachinePage(QWidget):
         self.view.set_mode("start" if on else "select")
         if on:
             self.view.setFocus()
-            self.lb_sel.setText("Точка врезания: кликните на векторе нужной траектории (G — выключить, Esc — выход).")
+            self.lb_sel.setText("Точка врезания: кликните у внешнего контура (Shift — разрешить и внутренние). G — выключить, Esc — выход.")
 
     def _start_picked(self, k: int, x: float, y: float):
         lst = self.sheet_paths.get(self._cur_sheet(), [])
@@ -939,6 +954,13 @@ class CamTab(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
+        self.tabs.setTabsClosable(True)
+        self.tabs.tabCloseRequested.connect(self._close_machine)
+        self.btn_add = QPushButton("+")
+        self.btn_add.setToolTip("Добавить станок")
+        self.btn_add.setFixedWidth(34)
+        self.btn_add.clicked.connect(self._add_machine)
+        self.tabs.setCornerWidget(self.btn_add, Qt.TopLeftCorner)
         self.tabs.currentChanged.connect(self._tab_changed)
         lay.addWidget(self.tabs)
         self._names: list[str] = []
@@ -957,7 +979,7 @@ class CamTab(QWidget):
                 w.deleteLater()
             for m in ms:
                 pg = MachinePage(self.get_context, m.name)
-                pg.machines_requested.connect(self.machines_requested.emit)
+                pg.machines_requested.connect(self._machines_dialog)
                 self.tabs.addTab(pg, m.name)
             self._names = names
             if cur in names:
@@ -974,3 +996,45 @@ class CamTab(QWidget):
             pg = self.tabs.widget(i)
             if pg is not None:
                 pg.refresh()
+
+    def _machines_dialog(self):
+        self.machines_requested.emit()          # окно «Станки…» открывается синхронно
+        self.refresh()                          # после закрытия — обновить вкладки
+
+    def _add_machine(self):
+        from PySide6.QtWidgets import QInputDialog
+        from ..cam.machine import Machine, save_machine
+        ms = load_machines()
+        name, ok = QInputDialog.getText(self, "Новый станок", "Название станка:")
+        name = name.strip()
+        if not ok or not name:
+            return
+        if any(m.name.lower() == name.lower() for m in ms):
+            QMessageBox.information(self, "Новый станок", "Станок с таким названием уже есть.")
+            return
+        cur = self.tabs.tabText(self.tabs.currentIndex()) if self.tabs.count() else ""
+        base = next((m for m in ms if m.name == cur), None)
+        d = base.to_dict() if base else {}
+        d["name"] = name
+        save_machine(Machine.from_dict(d))
+        if base is not None and any(t.machine == cur for t in load_tools()) and QMessageBox.question(
+                self, "Фрезы", f"Скопировать фрезы станка «{cur}» на «{name}»?") == QMessageBox.Yes:
+            import dataclasses
+            tools = load_tools()
+            tools += [dataclasses.replace(t, machine=name) for t in tools if t.machine == cur]
+            save_tools(tools)
+        self.refresh()
+        if name in self._names:
+            self.tabs.setCurrentIndex(self._names.index(name))
+        QMessageBox.information(self, "Новый станок", "Станок создан по образцу текущего. Ориентацию, размеры стола и пост настройте в «Станки…».")
+
+    def _close_machine(self, i: int):
+        from ..cam.machine import delete_machine
+        if self.tabs.count() <= 1:
+            QMessageBox.information(self, "Станки", "Нужен хотя бы один станок.")
+            return
+        name = self.tabs.tabText(i)
+        if QMessageBox.question(self, "Удалить станок", f"Удалить станок «{name}»? Его фрезы останутся в базе, но показываться не будут.") != QMessageBox.Yes:
+            return
+        delete_machine(name)
+        self.refresh()

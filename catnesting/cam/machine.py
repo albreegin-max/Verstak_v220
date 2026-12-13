@@ -40,6 +40,11 @@ class Machine:
             m.z_ref = "material"
         return m
 
+    def sheet_fits(self, sheet_w: float, sheet_h: float) -> bool:
+        """Помещается ли лист в рабочее поле станка (в вертикальной ориентации лист повёрнут на 90°)."""
+        wr, hr = (sheet_h, sheet_w) if self.orientation == "v" else (sheet_w, sheet_h)
+        return self.table_x >= wr - 0.5 and self.table_y >= hr - 0.5
+
     def table_geometry(self, sheet_w: float, sheet_h: float):
         return _table_geometry(self, sheet_w, sheet_h)
 

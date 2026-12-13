@@ -48,3 +48,11 @@ def test_table_geometry():
     assert ex == (0, -1) and ey == (1, 0)       # станочный X идёт вниз по листу, Y — вправо
     r, o, _ = Machine(origin="tr", table_x=3000, table_y=2200).table_geometry(2800, 2070)
     assert o == (2800, 2070) and r[2] == 2800 and r[3] == 2070
+
+
+def test_sheet_fits():
+    from catnesting.cam.machine import Machine
+    m = Machine(name="t", orientation="v", table_x=2100, table_y=2800)
+    assert m.sheet_fits(2800, 2070)          # лист повёрнут на 90°
+    m.orientation = "h"
+    assert not m.sheet_fits(2800, 2070)      # длинная сторона 2800 > стол по X 2100

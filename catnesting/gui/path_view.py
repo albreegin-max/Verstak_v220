@@ -405,9 +405,14 @@ class PathView(QGraphicsView):
 
     def _nearest_path_point(self, x: float, y: float):
         best = None
+        from PySide6.QtWidgets import QApplication
+        every = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)     # Shift — разрешить и внутренние контуры
+        has_outer = any(p.loop.kind == "outer" for p in self.paths)
         for k, p in enumerate(self.paths):
             if p.op == "drill" and p.center_drill:
                 continue
+            if has_outer and not every and p.loop.kind != "outer":
+                continue                                       # точка врезания обычно нужна только на внешнем контуре
             px, py, d = project_to_loop(p.loop.pts, x, y)
             if best is None or d < best[0]:
                 best = (d, k, px, py)
