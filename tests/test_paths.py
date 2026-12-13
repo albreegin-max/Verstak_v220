@@ -198,3 +198,26 @@ def test_detach_part():
     post = Post.from_file(sorted(glob.glob(os.path.join(ROOT, "catnesting", "cam", "posts", "*.con")))[0])
     text, _ = paths_program(npaths, post, "t", w, h, Machine())
     assert "G1" in text or "G01" in text
+
+
+def test_simulation_heightmap():
+    import numpy as np
+    from catnesting.cam import sim
+    from catnesting.cam.paths import Loop
+    sq = np.array([[100, 100], [200, 100], [200, 200], [100, 200]], float)
+    t = Tool("A", diameter=6, number=1)
+    through = default_path(Loop(0, 0, "outer", sq), t, 16.0)
+    pocket = default_path(Loop(1, 0, "pocket", np.array([[300, 100], [400, 100], [400, 200], [300, 200]], float)), t, 16.0,
+                          op="pocket", depth=5.0)
+    r = sim.simulate(500, 300, 16.0, [through, pocket], max_px=500)
+    h, s = r.h, r.s
+
+    def at(x, y):
+        return float(h[int(y * s), int(x * s)])
+    assert at(50, 50) == 16.0                                   # нетронутая плита
+    assert at(97, 150) < 0.5 and at(203, 150) < 0.5            # рез снаружи контура: ось на 3 мм от линии
+    assert at(150, 150) == 16.0                                 # середина детали цела
+    assert abs(at(350, 150) - 11.0) < 0.6                       # выборка глубиной 5 мм: остаётся 11
+    assert abs(at(305, 105) - 11.0) < 0.6
+    lv = sim.slice_levels(r, 3.0)
+    assert lv[0] == 0.0 and lv[-1] == 16.0 and any(abs(v - 11.0) < 0.3 for v in lv)

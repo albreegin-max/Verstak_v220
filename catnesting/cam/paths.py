@@ -343,7 +343,7 @@ class CamPath:
         s = self.real_side
         if self.op == "drill" and self.center_drill:
             return []
-        if self.op == "pocket":
+        if self.op == "pocket" or (self.op == "drill" and self.depth_value > 0):      # глухое отверстие больше фрезы — выбирается целиком, без «пробки»
             q = offset_loop(pts, -r)
             outs = []
             step = max(self.tool.step_over, 0.1)
@@ -352,6 +352,17 @@ class CamPath:
                 q = offset_loop(q, -step)
             if not outs:
                 return []
+            for _ in range(6):                  # «остров» в центре, оставшийся между последним кольцом и серединой — добираем
+                last = outs[-1]
+                if offset_loop(last, -r) is None:
+                    break
+                nxt = next((q2 for q2 in (offset_loop(last, -step * fr) for fr in (0.75, 0.5, 0.35, 0.2, 0.1)) if q2 is not None), None)
+                if nxt is None:                 # совсем малый остров: короткий проход через его центр
+                    c = last.mean(axis=0)
+                    nxt = np.array([[c[0] - 0.1, c[1] - 0.1], [c[0] + 0.1, c[1] - 0.1], [c[0] + 0.1, c[1] + 0.1], [c[0] - 0.1, c[1] + 0.1]])
+                    outs.append(nxt)
+                    break
+                outs.append(nxt)
         else:
             q = pts if s == "on" else offset_loop(pts, r if s == "out" else -r)
             if q is None:

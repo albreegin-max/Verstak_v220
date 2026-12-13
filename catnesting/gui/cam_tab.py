@@ -564,13 +564,25 @@ class MachinePage(QWidget):
         for b in (b_all, self.btn_start, b_fit):
             bar.addWidget(b)
         bar.addStretch(1)
-        mid.addLayout(bar)
         self.view = PathView()
         self.view.selection_changed.connect(self._selection)
         self.btn_start.toggled.connect(self._start_mode)
         self.view.toggle_start.connect(lambda: self.btn_start.setChecked(not self.btn_start.isChecked()))
         self.view.start_picked.connect(self._start_picked)
-        mid.addWidget(self.view, 1)
+        from PySide6.QtWidgets import QTabWidget
+        from .view3d import View3D
+        self.view_tabs = QTabWidget()
+        self.view_tabs.setDocumentMode(True)
+        p2d = QWidget()
+        l2 = QVBoxLayout(p2d)
+        l2.setContentsMargins(0, 4, 0, 0)
+        l2.addLayout(bar)
+        l2.addWidget(self.view, 1)
+        self.view3d = View3D()
+        self.view_tabs.addTab(p2d, "2D вид")
+        self.view_tabs.addTab(self.view3d, "3D вид · симуляция")
+        self.view_tabs.currentChanged.connect(lambda i: i == 1 and self._update_3d())
+        mid.addWidget(self.view_tabs, 1)
         self.lb_sel = QLabel("Выделите контуры кликом или рамкой (слева направо — целиком внутри рамки), выберите фрезу и нажмите «Создать траектории».")
         self.lb_sel.setWordWrap(True)
         mid.addWidget(self.lb_sel)
@@ -1039,6 +1051,13 @@ class MachinePage(QWidget):
             self.paths.scrollToItem(first)
         self.view.set_highlight(ks, scroll=False)
 
+    def _update_3d(self):
+        """Передать 3D-виду станок, размеры листа, толщину и включённые траектории (пересчёт — только если вкладка открыта)."""
+        i = self._cur_sheet()
+        lst = [p for p in self.sheet_paths.get(i, []) if p.enabled]
+        th = max([p.thickness for p in lst] + [float((self._ctx or {}).get("thickness") or 0.0)] + [0.0]) or 16.0
+        self.view3d.set_data(self._cur_machine(), *self._dims(i), th, lst)
+
     def _fill_paths(self, select: list | None = None):
         from PySide6.QtWidgets import QTreeWidgetItem
         lst = self.sheet_paths.get(self._cur_sheet(), [])
@@ -1067,6 +1086,7 @@ class MachinePage(QWidget):
             g.setExpanded(self._grp_open.get(key, True))
         self.paths.blockSignals(False)
         self.view.set_highlight(sorted(keep), scroll=False)
+        self._update_3d()
 
     @staticmethod
     def _style_state(it, on: bool):

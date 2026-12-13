@@ -69,3 +69,31 @@ def test_preview_geometry():
     out = pv.scene("cut", "out")["path"]
     inn = pv.scene("cut", "in")["path"]
     assert out[:, 0].max() > inn[:, 0].max()          # снаружи путь шире, чем внутри
+
+
+def test_view3d_math():
+    from catnesting.cam import view3d_math as vm
+    from catnesting.cam.machine import Machine
+    # вид сверху: X вправо, Y вверх на экране
+    x, y, _ = vm.project(10, 0, 0, 0, 90)
+    assert abs(x - 10) < 1e-9 and abs(y) < 1e-9
+    x, y, _ = vm.project(0, 10, 0, 0, 90)
+    assert abs(x) < 1e-9 and abs(y - 10) < 1e-9
+    # высота поднимает точку вверх на экране
+    assert vm.project(0, 0, 10, 35, 30)[1] > 0
+    for org in ("bl", "br", "tl", "tr", "c"):
+        m = Machine(name="t", orientation="h", origin=org, table_x=2700, table_y=2100)
+        x0, y0, x1, y1 = vm.table_rect(m)
+        assert abs((x1 - x0) - 2700) < 1e-6 and abs((y1 - y0) - 2100) < 1e-6
+        a, b, c, d, e, f = vm.sheet_affine(m, 2440, 1220)
+        # углы листа попадают в стол
+        for (px, py) in ((0, 0), (2440, 0), (0, 1220), (2440, 1220)):
+            X, Y = a * px + c * py + e, b * px + d * py + f
+            assert x0 - 1e-6 <= X <= x1 + 1e-6 and y0 - 1e-6 <= Y <= y1 + 1e-6, (org, X, Y)
+    mv = Machine(name="v", orientation="v", origin="bl", table_x=2100, table_y=2800)
+    x0, y0, x1, y1 = vm.table_rect(mv)
+    a, b, c, d, e, f = vm.sheet_affine(mv, 2440, 1220)
+    for (px, py) in ((0, 0), (2440, 0), (0, 1220), (2440, 1220)):
+        X, Y = a * px + c * py + e, b * px + d * py + f
+        assert x0 - 1e-6 <= X <= x1 + 1e-6 and y0 - 1e-6 <= Y <= y1 + 1e-6
+    assert vm.nice_step(2700) in (200, 500, 250) and vm.nice_step(95) in (5, 10)
