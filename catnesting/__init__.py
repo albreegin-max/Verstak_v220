@@ -4,4 +4,4 @@ APP_NAME = "CatNesting"            # техническое имя (папка �
 BRAND = "Верстак"                  # имя программы для пользователя
 BRAND_TAGLINE = "Мебель от идеи до станка"
 BRAND_CREDIT = "Придумано и написано вместе с Claude (Anthropic)"
-__version__ = "0.42.1"
+__version__ = "0.42.4"

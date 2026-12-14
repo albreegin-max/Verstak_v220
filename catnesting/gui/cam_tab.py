@@ -559,7 +559,7 @@ class MachinePage(QWidget):
         b_all.clicked.connect(self._select_all)
         self.btn_start = QPushButton("Точка врезания (G)")
         self.btn_start.setCheckable(True)
-        self.btn_start.setToolTip("Клавиша G: затем кликните на векторе траектории — врезание начнётся в этой точке (по умолчанию липнет только к внешним контурам; Shift — и к внутренним). Esc — выход.")
+        self.btn_start.setToolTip("Клавиша G: затем кликните на векторе траектории — врезание начнётся в этой точке (по умолчанию липнет только к внешним контурам; Ctrl — и к внутренним; Shift — к середине прямого отрезка; Alt — к углам, четвертям сторон и окружностей). Esc — выход.")
         b_fit = QPushButton("Показать всё")
         b_fit.clicked.connect(lambda: self.view.fit())
         for b in (b_all, self.btn_start, b_fit):
@@ -1251,7 +1251,7 @@ class MachinePage(QWidget):
         self.view.set_mode("start" if on else "select")
         if on:
             self.view.setFocus()
-            self.lb_sel.setText("Точка врезания: кликните у внешнего контура (Shift — разрешить и внутренние). G — выключить, Esc — выход.")
+            self.lb_sel.setText("Точка врезания: кликните у внешнего контура (Ctrl — разрешить и внутренние; Shift — к середине отрезка; Alt — к углам/четвертям). G — выключить, Esc — выход.")
 
     def _start_picked(self, k: int, x: float, y: float):
         lst = self.sheet_paths.get(self._cur_sheet(), [])

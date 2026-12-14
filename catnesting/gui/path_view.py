@@ -8,7 +8,7 @@ from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPolygon
 from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem,
                                QGraphicsView)
 
-from ..cam.paths import PLUNGE_SYMBOL, CamPath, Loop, project_to_loop
+from ..cam.paths import PLUNGE_SYMBOL, CamPath, Loop, nearest_snap, project_to_loop, segment_midpoint
 
 COL_OUTER = QColor(120, 190, 255)
 COL_INNER = QColor(255, 160, 90)
@@ -463,9 +463,12 @@ class PathView(QGraphicsView):
         best = None
         try:
             from PySide6.QtWidgets import QApplication
-            every = bool(int(QApplication.keyboardModifiers().value) & int(Qt.ShiftModifier.value))   # Shift — и внутренние контуры
+            mods = int(QApplication.keyboardModifiers().value)
+            every = bool(mods & int(Qt.ControlModifier.value))       # Ctrl — и внутренние контуры
+            middle = bool(mods & int(Qt.ShiftModifier.value))        # Shift — прилипание к середине отрезка
+            key = bool(mods & int(Qt.AltModifier.value))             # Alt — углы, четверти сторон и окружностей
         except Exception:
-            every = False
+            every = middle = key = False
         has_outer = any(p.loop.kind == "outer" for p in self.paths)
         for k, p in enumerate(self.paths):
             if p.op == "drill" and p.center_drill:
@@ -473,6 +476,10 @@ class PathView(QGraphicsView):
             if has_outer and not every and p.loop.kind != "outer":
                 continue                                       # точка врезания обычно нужна только на внешнем контуре
             px, py, d = project_to_loop(p.loop.pts, x, y)
+            if key:
+                px, py, d = nearest_snap(p.loop.pts, x, y)
+            elif middle:
+                px, py, d = segment_midpoint(p.loop.pts, x, y)
             if best is None or d < best[0]:
                 best = (d, k, px, py)
         return best

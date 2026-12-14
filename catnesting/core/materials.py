@@ -19,6 +19,7 @@ class Material:
     tool_diameter: float = 0.0   # диаметр фрезы, мм
     count: int = 0               # лимит листов (0 — сколько потребуется; для комплектов — 10 по умолчанию)
     texture_vertical: bool = False   # текстура вдоль ширины листа
+    origin: str = "bl"              # угол листа, от которого укладываются детали (bl/br/tl/tr)
     color: str = "#f2f2ee"
     texture: str = "plain"       # plain / wood / plywood / mdf / hdf / image
     image_b64: str = ""          # своя картинка (уменьшенная), если texture == "image"
@@ -28,7 +29,7 @@ class Material:
         """Настройки раскладки: общие (алгоритм, текстура, комплекты) из base, лист и отступы — этого материала."""
         return dataclasses.replace(base, width=self.width, height=self.height, margin=self.margin, gap=self.gap,
                                    tool_diameter=self.tool_diameter, count=self.count,
-                                   texture_vertical=self.texture_vertical)
+                                   texture_vertical=self.texture_vertical, origin=self.origin)
 
     @property
     def eff_thickness(self) -> float:

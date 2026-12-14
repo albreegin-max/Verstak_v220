@@ -221,3 +221,23 @@ def test_simulation_heightmap():
     assert abs(at(305, 105) - 11.0) < 0.6
     lv = sim.slice_levels(r, 3.0)
     assert lv[0] == 0.0 and lv[-1] == 16.0 and any(abs(v - 11.0) < 0.3 for v in lv)
+
+
+def test_segment_midpoint_snaps_to_straight_run():
+    from catnesting.cam.paths import segment_midpoint
+    sq = np.array([[0, 0], [50, 0], [100, 0], [100, 60], [0, 60]], float)       # нижняя сторона из двух коллинеарных рёбер
+    mx, my, d = segment_midpoint(sq, 20, 3)
+    assert abs(mx - 50) < 1e-6 and abs(my) < 1e-6 and abs(d - 3) < 1e-6
+    mx, my, _ = segment_midpoint(sq, 98, 30)
+    assert abs(mx - 100) < 1e-6 and abs(my - 30) < 1e-6
+
+
+def test_nearest_snap_corners_quarters_and_circle():
+    from catnesting.cam.paths import nearest_snap
+    rect = np.array([[0, 0], [100, 0], [100, 60], [0, 60]], float)
+    assert np.allclose(nearest_snap(rect, 22, 4)[:2], (25, 0))          # четверть нижней стороны
+    assert np.allclose(nearest_snap(rect, 3, 58)[:2], (0, 60))          # угол
+    a = np.linspace(0, 2 * np.pi, 72, endpoint=False)
+    circ = np.column_stack([50 + 30 * np.cos(a), 40 + 30 * np.sin(a)])
+    px, py, _ = nearest_snap(circ, 79, 45)
+    assert abs(px - 80) < 0.1 and abs(py - 40) < 0.1                     # крайняя правая точка окружности

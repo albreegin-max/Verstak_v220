@@ -119,3 +119,31 @@ def test_layer_vo_is_pocket():
     op = parse_layer("VO_4")
     assert op.kind == "pocket" and op.depth == 4
     assert "VO_4" in blind_layers(["FK_6", "VO_4", "Z_10_6"])
+
+
+def test_nest_origin_corners():
+    import os
+    import numpy as np
+    from catnesting.core.project import Project, SheetSettings
+    from catnesting.importer import read_drawing
+    from catnesting.nesting.engine import nest, verify_result
+    from test_export import ROOT
+    pr = Project()
+    pr.add_raw(read_drawing(os.path.join(ROOT, "samples", "03_plate_with_holes_spline_ellipse.dxf")))
+    out = {}
+    for org in ("bl", "br", "tl", "tr"):
+        gs = [g for _, g in pr.entries()]
+        for g in gs:
+            g.qty = 3
+        res = nest(gs, SheetSettings(width=1500, height=1000, margin=10, gap=6, variants=1, workers=1, origin=org, bbox_check=False))[0]
+        sh = res.sheets[0]
+        assert sh.placed and not res.unplaced
+        assert all(float(np.linalg.det(p.matrix[:2, :2])) > 0 for p in sh.placed)       # детали не отражены
+        cx = np.mean([(p.bbox[0] + p.bbox[2]) / 2 for p in sh.placed])
+        cy = np.mean([(p.bbox[1] + p.bbox[3]) / 2 for p in sh.placed])
+        out[org] = (cx, cy)
+        assert verify_result(res)["ok"], verify_result(res)["problems"]
+    assert out["bl"][0] < 750 and out["bl"][1] < 500
+    assert out["br"][0] > 750 and out["br"][1] < 500
+    assert out["tl"][0] < 750 and out["tl"][1] > 500
+    assert out["tr"][0] > 750 and out["tr"][1] > 500

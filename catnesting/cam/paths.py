@@ -438,6 +438,82 @@ def project_to_loop(pts: np.ndarray, x: float, y: float):
     return float(c[i][0]), float(c[i][1]), float(dist[i])
 
 
+def segment_midpoint(pts: np.ndarray, x: float, y: float, tol_deg: float = 1.5):
+    """Середина прямого участка контура, ближайшего к (x, y): подряд идущие рёбра почти на одной прямой считаются одним отрезком.
+    Возвращает (mx, my, расстояние от (x, y) до отрезка)."""
+    p = np.asarray(pts, float)
+    n = len(p)
+    a, b = p, np.roll(p, -1, axis=0)
+    d = b - a
+    L2 = np.maximum((d ** 2).sum(axis=1), 1e-12)
+    t = np.clip(((x - a[:, 0]) * d[:, 0] + (y - a[:, 1]) * d[:, 1]) / L2, 0.0, 1.0)
+    c = a + d * t[:, None]
+    i = int(np.argmin(np.hypot(c[:, 0] - x, c[:, 1] - y)))
+    ang = np.arctan2(d[:, 1], d[:, 0])
+
+    def same(j, k):
+        da = abs((ang[j] - ang[k] + math.pi) % (2 * math.pi) - math.pi)
+        return math.degrees(da) <= tol_deg
+
+    lo = hi = i
+    for _ in range(n):
+        j = (lo - 1) % n
+        if j == hi or not same(j, lo):
+            break
+        lo = j
+    for _ in range(n):
+        j = (hi + 1) % n
+        if j == lo or not same(j, hi):
+            break
+        hi = j
+    s0, s1 = p[lo], p[(hi + 1) % n]
+    m = (s0 + s1) / 2.0
+    q = np.array([x, y])
+    dd = s1 - s0
+    tt = float(np.clip(np.dot(q - s0, dd) / max(float(np.dot(dd, dd)), 1e-12), 0, 1))
+    return float(m[0]), float(m[1]), float(np.hypot(*(q - (s0 + dd * tt))))
+
+
+def _straight_runs(p: np.ndarray, tol_deg: float = 1.5) -> list:
+    """Прямые участки замкнутого контура: [(начало, конец)], подряд идущие почти коллинеарные рёбра слиты."""
+    n = len(p)
+    d = np.roll(p, -1, axis=0) - p
+    ang = np.arctan2(d[:, 1], d[:, 0])
+    brk = [i for i in range(n) if abs((ang[i] - ang[i - 1] + math.pi) % (2 * math.pi) - math.pi) > math.radians(tol_deg)]
+    if not brk:
+        return []
+    runs = []
+    for k, b in enumerate(brk):
+        e = brk[(k + 1) % len(brk)]
+        runs.append((p[b], p[e]))                      # вершины b … e: от начала участка до начала следующего
+    return runs
+
+
+def snap_points(pts: np.ndarray) -> list:
+    """Характерные точки контура для прилипания: углы, середины и четверти прямых сторон, крайние точки (четверти окружности)."""
+    p = np.asarray(pts, float)
+    out = []
+    size = float(max(np.ptp(p[:, 0]), np.ptp(p[:, 1])))
+    thr = max(3.0, 0.2 * size)
+    for s0, s1 in _straight_runs(p):
+        if float(np.hypot(*(s1 - s0))) < thr:
+            continue                                   # короткие звенья — это дуга, не сторона
+        for t in (0.0, 0.25, 0.5, 0.75):
+            q = s0 + (s1 - s0) * t
+            out.append((float(q[0]), float(q[1])))
+    for arr in (p[:, 0], p[:, 1]):
+        for k in (int(np.argmin(arr)), int(np.argmax(arr))):
+            out.append((float(p[k][0]), float(p[k][1])))
+    return out
+
+
+def nearest_snap(pts: np.ndarray, x: float, y: float):
+    """Ближайшая характерная точка контура: (px, py, расстояние)."""
+    cand = snap_points(pts)
+    best = min(cand, key=lambda c: math.hypot(c[0] - x, c[1] - y))
+    return best[0], best[1], math.hypot(best[0] - x, best[1] - y)
+
+
 def nearest_vertex(loop: Loop, x: float, y: float) -> int:
     d = np.hypot(loop.pts[:, 0] - x, loop.pts[:, 1] - y)
     return int(np.argmin(d))

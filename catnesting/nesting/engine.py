@@ -203,10 +203,12 @@ def _in_solid(pt, loops) -> bool:
 class Orient:
     """Деталь, повёрнутая на угол: локальные контуры (bbox в нуле), маска, образцы границы."""
 
-    def __init__(self, part: Part, angle: float, r: float, sample_step: float, flip: bool = False, matrix=None):
+    def __init__(self, part: Part, angle: float, r: float, sample_step: float, flip: bool = False, matrix=None, mirror=(False, False)):
         R = mat_rotate(math.radians(angle))
         if flip:
             R = R @ np.diag([-1.0, 1.0, 1.0])
+        if mirror[0] or mirror[1]:                  # раскладка от другого угла: считаем в зеркальной системе, потом отражаем лист целиком
+            R = np.diag([-1.0 if mirror[0] else 1.0, -1.0 if mirror[1] else 1.0, 1.0]) @ R
         if matrix is not None:
             R = np.asarray(matrix, float)       # готовая матрица (замороженная деталь)
         self.flip = flip
@@ -263,6 +265,8 @@ class _Engine:
         for f in self.fixed + self.locked:
             self.taken[f["gi"]] += 1
         self.s = settings
+        org = getattr(settings, "origin", "bl") or "bl"
+        self.mirror = (org in ("br", "tr"), org in ("tl", "tr"))
         self.r = max(0.5, settings.resolution)
         self.need = max(settings.eff_gap, 0.05)
         self.rad = self.need / self.r + 0.9           # радиус блокировки в клетках (с запасом)
@@ -274,6 +278,15 @@ class _Engine:
         self._mf_lru: dict = {}           # ограничение памяти под спектры масок
         pieces = sum(g.qty for g in groups if g.enabled)
         self.angle_step = 15.0 if pieces <= 40 else 30.0 if pieces <= 120 else 45.0
+
+    def _fu(self) -> np.ndarray:
+        """Отражение поля раскладки (без отступов) для выбранного угла начала; единичная матрица — от нижнего левого."""
+        mx, my = self.mirror
+        return np.array([[-1.0 if mx else 1.0, 0.0, self.uw if mx else 0.0],
+                         [0.0, -1.0 if my else 1.0, self.uh if my else 0.0], [0.0, 0.0, 1.0]])
+
+    def _to_nest(self, M: np.ndarray) -> np.ndarray:
+        return self._fu() @ M                 # отражение — собственная обратная
 
     def src(self, vi: int) -> int:
         return vi if vi < self.n else self.locked[vi - self.n]["gi"]
@@ -293,7 +306,7 @@ class _Engine:
         key = (gi, angle)
         o = self.orients.get(key)
         if o is None:
-            o = Orient(self.groups[self.src(gi)].sample, angle, self.r, self.sample_step, self.flip_of(gi))
+            o = Orient(self.groups[self.src(gi)].sample, angle, self.r, self.sample_step, self.flip_of(gi), mirror=self.mirror)
             smp = self.groups[self.src(gi)].sample
             o.maxdim = int(math.ceil(math.hypot(smp.width, smp.height) / self.r)) + 3   # любой угол влезает
             self.orients[key] = o
@@ -511,7 +524,7 @@ class _Engine:
             while len(sheets) <= f["sheet"]:
                 sheets.append(_Sheet(self.H, self.W))
             sh = sheets[f["sheet"]]
-            M = mat_translate(-m, -m) @ np.asarray(f["matrix"], float)
+            M = self._to_nest(mat_translate(-m, -m) @ np.asarray(f["matrix"], float))
             o = Orient(self.groups[f["gi"]].sample, float(f.get("angle", 0.0)), self.r, self.sample_step,
                        bool(f.get("flip", False)), M)
             smp = self.groups[f["gi"]].sample
@@ -535,8 +548,11 @@ class _Engine:
             for it in sh.items:
                 si = self.src(it.gi)
                 g = self.groups[si]
-                m = mat_translate(s.margin + it.x, s.margin + it.y) @ it.orient.base
-                bb = (s.margin + it.x, s.margin + it.y, s.margin + it.x + it.orient.bw, s.margin + it.y + it.orient.bh)
+                Fu = self._fu()
+                m = mat_translate(s.margin, s.margin) @ Fu @ mat_translate(it.x, it.y) @ it.orient.base
+                xs = sorted((Fu[0, 0] * it.x + Fu[0, 2], Fu[0, 0] * (it.x + it.orient.bw) + Fu[0, 2]))
+                ys = sorted((Fu[1, 1] * it.y + Fu[1, 2], Fu[1, 1] * (it.y + it.orient.bh) + Fu[1, 2]))
+                bb = (s.margin + xs[0], s.margin + ys[0], s.margin + xs[1], s.margin + ys[1])
                 ns.placed.append(PlacedPart(si, g, g.sample, it.orient.angle, m, bb, bool(it.orient.flip),
                                             it.frozen, it.lock, it.gid))
             out.append(ns)
@@ -582,7 +598,11 @@ def nest(entries: list[PartGroup], settings: SheetSettings, progress=None, cance
     """
     if getattr(settings, "cut_mode", "mill") == "saw":          # раскрой под пилу: гильотинный алгоритм
         from .saw import saw_nest
-        return saw_nest(entries, settings, progress, cancel, fixed, locked)
+        res = saw_nest(entries, settings, progress, cancel, fixed, locked)
+        if not fixed and not locked:
+            for r in res:
+                _reflect_layout(r, settings)
+        return res
     groups = list(entries)
     active = [i for i, g in enumerate(groups) if g.enabled and g.qty > 0]
     strategies = _strategies([groups[i] for i in active], settings.variants)
@@ -614,10 +634,30 @@ def nest(entries: list[PartGroup], settings: SheetSettings, progress=None, cance
     if getattr(settings, "bbox_check", True) and not fixed and not locked:
         cand = _bbox_candidate(groups, settings, cancel)
         if cand is not None:
+            _reflect_layout(cand, settings)
             results.append(cand)
     results.sort(key=lambda r: (sum(n for _, n, _ in r.unplaced), r.stats["sheets"],
                                 r.sheets[-1].extent_area if r.sheets else 0.0))
     return results
+
+
+def _reflect_layout(res, settings: SheetSettings) -> None:
+    """Прямоугольная укладка (габаритные рамки, пила): сдвигаем рамки к выбранному углу листа. Детали не отражаются —
+    переносится только положение рамок, поэтому раскладка остаётся допустимой."""
+    org = getattr(settings, "origin", "bl") or "bl"
+    mx, my = org in ("br", "tr"), org in ("tl", "tr")
+    if not (mx or my):
+        return
+    for sh in res.sheets:
+        W, H = sh.width, sh.height
+        for p in sh.placed:
+            x0, y0, x1, y1 = p.bbox
+            dx = (W - x1 - x0) if mx else 0.0
+            dy = (H - y1 - y0) if my else 0.0
+            p.matrix = mat_translate(dx, dy) @ p.matrix
+            p.bbox = (x0 + dx, y0 + dy, x1 + dx, y1 + dy)
+        sh.cuts = [((W - c[0]) if mx else c[0], (H - c[1]) if my else c[1], (W - c[2]) if mx else c[2], (H - c[3]) if my else c[3])
+                   for c in sh.cuts]
 
 
 def _bbox_candidate(groups, settings: SheetSettings, cancel=None):

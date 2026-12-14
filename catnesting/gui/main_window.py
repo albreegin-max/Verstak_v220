@@ -456,6 +456,7 @@ class MainWindow(QMainWindow):
         self.sp_gap.setValue(m.gap)
         self.sp_tool.setValue(m.tool_diameter)
         self.cb_tex.setCurrentIndex(1 if m.texture_vertical else 0)
+        self.cb_origin.setCurrentIndex(max(0, self.cb_origin.findData(getattr(m, "origin", "bl"))))
         self._loading_panel = False
 
     def _panel_changed(self, *_a):
@@ -470,6 +471,7 @@ class MainWindow(QMainWindow):
         m.tool_diameter = self.sp_tool.value()
         m.thickness = self.sp_thick.value()
         m.texture_vertical = self.cb_tex.currentIndex() == 1
+        m.origin = self.cb_origin.currentData() or "bl"
         self._save_library()
 
     def _on_curmat(self, _i=0):
@@ -1510,6 +1512,13 @@ class MainWindow(QMainWindow):
                                "(как в БАЗИС-Мебельщик), поэтому при «Вертикально» такие детали укладываются повёрнутыми на 90°.")
         form.addRow("Толщина плиты", self.sp_thick)
         form.addRow("Текстура листа", self.cb_tex)
+        self.cb_origin = QComboBox()
+        for k, t in (("bl", "Левый нижний угол"), ("tl", "Левый верхний угол"), ("br", "Правый нижний угол"), ("tr", "Правый верхний угол")):
+            self.cb_origin.addItem(t, k)
+        self.cb_origin.setToolTip("От какого угла листа укладываются детали. Задайте тот угол, от которого начинается лист на станке\n"
+                                  "(начало координат станка): детали встанут вплотную к нему, а свободное место останется с противоположной стороны.\n"
+                                  "Сами детали при этом не отражаются.")
+        form.addRow("Начало раскладки", self.cb_origin)
         form.addRow("Лимит листов", self.sp_count)
         form.addRow("Отступ от края", self.sp_margin)
         form.addRow("Зазор между деталями", self.sp_gap)
@@ -1517,6 +1526,7 @@ class MainWindow(QMainWindow):
         for sw in (self.sp_w, self.sp_h, self.sp_thick, self.sp_margin, self.sp_gap, self.sp_tool, self.sp_count):
             sw.valueChanged.connect(self._panel_changed)
         self.cb_tex.currentIndexChanged.connect(self._panel_changed)
+        self.cb_origin.currentIndexChanged.connect(self._panel_changed)
         self._form_sheet = form
         lay.addWidget(box)
 
@@ -2884,7 +2894,7 @@ class MainWindow(QMainWindow):
             margin=self.sp_margin.value(), gap=self.sp_gap.value(), tool_diameter=self.sp_tool.value(),
             keep_texture=self.chk_texture.isChecked(), free_rotation=self.chk_free.isChecked(), resolution=ACCURACY[self.cb_acc.currentIndex()][1],
             variants=self.sp_var.value(), workers=self.sp_workers.value(),
-            texture_vertical=self.cb_tex.currentIndex() == 1, kit_mode=False, kits=0,
+            texture_vertical=self.cb_tex.currentIndex() == 1, origin=self.cb_origin.currentData() or "bl", kit_mode=False, kits=0,
             cut_mode=self.project.cut_mode, saw_kerf=self.sp_kerf.value(),
             saw_depth=int(self.cb_depth.currentData() or 3), bbox_check=self.chk_bbox.isChecked())
 
