@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QInputDialog,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QInputDialog,
                                QLineEdit, QMessageBox, QPushButton, QVBoxLayout)
 
 from ..cam.machine import ORIENT, ORIGINS, Z_REFS, Machine, delete_machine, load_machines, save_machine
@@ -57,10 +57,12 @@ class MachineDialog(QDialog):
         self.home = _d(0, 500, 50)
         self.clear = _d(0, 100, 5)
         self.notes = QLineEdit()
+        self.inv_y = QCheckBox("Y отрицательный (Delta/Базис: вниз от начала — минус)")
         form.addRow("Название", self.name)
         form.addRow("Ориентация стола", self.orient)
         form.addRow("Начало координат", self.origin)
         form.addRow("Привязка по Z", self.zref)
+        form.addRow("", self.inv_y)
         form.addRow("Поле по X", self.tx)
         form.addRow("Поле по Y", self.ty)
         form.addRow("Пост-процессор", self.post)
@@ -100,12 +102,13 @@ class MachineDialog(QDialog):
         self.home.setValue(m.home_z)
         self.clear.setValue(m.clearance)
         self.notes.setText(m.notes)
+        self.inv_y.setChecked(bool(m.invert_y))
         self.st.setValue("machine_current", m.name)
 
     def _collect(self) -> Machine:
         return Machine(self.name.text().strip() or "Станок", self.orient.currentData(), self.origin.currentData(),
                        self.zref.currentData(), self.tx.value(), self.ty.value(), self.post.currentData() or "",
-                       self.home.value(), self.clear.value(), self.notes.text())
+                       self.home.value(), self.clear.value(), self.notes.text(), invert_y=self.inv_y.isChecked())
 
     def _save(self):
         old = self.cb.currentText()

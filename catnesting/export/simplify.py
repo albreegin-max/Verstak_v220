@@ -284,6 +284,14 @@ def _fit_one(P: np.ndarray, i: int, j: int, tol: float):
     dev = np.abs(np.hypot(*(seg - c).T) - r).max()
     if dev > tol:
         return False, 0.0
+    # каждая хорда между соседними вершинами не должна отходить от дуги больше допуска
+    # (иначе длинная прямая «склеивается» с началом соседней дуги в гигантскую дугу)
+    half = np.hypot(*np.diff(seg, axis=0).T) / 2.0
+    if half.max() >= r:
+        return False, 0.0
+    sag = r - np.sqrt(np.maximum(r * r - half * half, 0.0))
+    if sag.max() > max(tol, 0.01) * 1.5:
+        return False, 0.0
     a0 = math.atan2(*(P[i] - c)[::-1])
     am = math.atan2(*(P[m] - c)[::-1])
     a1 = math.atan2(*(P[j] - c)[::-1])

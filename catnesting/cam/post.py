@@ -173,6 +173,8 @@ class _Gen:
         def sub(m):
             nonlocal printed
             name = m.group(1)
+            if name == "N":
+                return "[N]"                         # номер кадра проставит _emit
             if name in values:
                 val = values[name]
                 typ = self.p.formats.get(name, ("#",))[0]
@@ -205,6 +207,8 @@ class _Gen:
         for tpl in self.p.lists.get(key, []):
             def sub(m):
                 n = m.group(1)
+                if n == "N":
+                    return "[N]"
                 v = vals.get(n)
                 if v is None:
                     return ""

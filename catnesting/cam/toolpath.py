@@ -62,6 +62,9 @@ def offset_loop(pts: np.ndarray, d: float):
     p = np.asarray(pts, float)
     if _area(p) < 0:
         p = p[::-1]
+    ok = np.hypot(*(np.roll(p, -1, axis=0) - p).T) > 1e-9      # повторные вершины (DXF из Базис) дают деление на ноль
+    if not ok.all():
+        p = p[ok]
     n = len(p)
     e = np.roll(p, -1, axis=0) - p
     ln = np.hypot(e[:, 0], e[:, 1])

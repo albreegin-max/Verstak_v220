@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace as dc_replace
+
 import math
 from dataclasses import dataclass, field
 
@@ -534,7 +536,14 @@ def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, s
     """Программа по списку траекторий в заданном порядке. Смена инструмента — при смене фрезы. -> (текст, предупреждения)."""
     warns: list[str] = []
     groups: list[tuple[ToolInfo, list]] = []
-    tf = (lambda x, y: machine.to_machine_xy(x, y, sheet_w, sheet_h)) if machine is not None else None
+    box = [1e18, 1e18, -1e18, -1e18]
+
+    def tf0(x, y):
+        X, Y = machine.to_machine_xy(x, y, sheet_w, sheet_h)
+        box[0], box[1], box[2], box[3] = min(box[0], X), min(box[1], Y), max(box[2], X), max(box[3], Y)
+        return X, Y
+
+    tf = tf0 if machine is not None else None
     last_key = None
     for p in paths:
         if not p.enabled:
@@ -551,6 +560,9 @@ def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, s
             moves = []
             for q in cl:
                 moves += contour_moves([(q, True)], cs)
+        if machine is not None and getattr(machine, "z_ref", "material") == "table":
+            th_p = float(p.thickness)                 # Z=0 на столе: поверхность плиты на высоте толщины
+            moves = [dc_replace(mv, z=mv.z + th_p) if (mv.z is not None and abs(mv.z - home_z) > 1e-9) else mv for mv in moves]
         key = (p.tool.number, p.tool.name, p.tool.diameter)
         if key != last_key:
             groups.append((ToolInfo(number=cs.tool_number, desc=f"{p.tool.name} D{p.tool.diameter:g}", rpm=cs.rpm, home_z=home_z), []))
@@ -558,5 +570,21 @@ def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, s
         groups[-1][1].extend(moves)
     if not groups:
         return "", warns + ["Нет траекторий для записи"]
+    if machine is not None and box[0] < 1e17 and getattr(machine, "kind", "router") == "router":
+        tx, ty = float(machine.table_x), float(machine.table_y)
+        if machine.origin == "c":
+            lx, hx, ly, hy = -tx / 2, tx / 2, -ty / 2, ty / 2
+        else:
+            lx, hx = 0.0, tx
+            ly, hy = (-ty, 0.0) if machine.invert_y else (0.0, ty)
+        eps = 0.5
+        bad = []
+        if box[0] < lx - eps or box[2] > hx + eps:
+            bad.append(f"X {box[0]:.1f}…{box[2]:.1f} (поле станка {lx:g}…{hx:g})")
+        if box[1] < ly - eps or box[3] > hy + eps:
+            bad.append(f"Y {box[1]:.1f}…{box[3]:.1f} (поле станка {ly:g}…{hy:g})")
+        if bad:
+            warns.append("ВЫХОД ЗА РАБОЧЕЕ ПОЛЕ СТАНКА «" + machine.name + "»: " + "; ".join(bad)
+                         + ". Станок остановится по мягкому лимиту — проверьте ориентацию и начало координат станка и лист.")
     th = max((p.thickness for p in paths if p.enabled), default=16.0)
     return post.generate(groups, name, (sheet_w, sheet_h, th)), warns

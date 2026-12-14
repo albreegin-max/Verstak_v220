@@ -1,0 +1,46 @@
+; KDT Delta (NC), дуги в мм, автосмена инструмента. Составлен по программе БАЗИС-Мебельщик (пост "KDT Delta", 14.12.2026).
+; Z - от поверхности материала (вглубь - минус), номера кадров N10, N20..., G53 - машинные координаты.
+; M129 M123 M125 и безопасная высота Z-15 перенесены из образца Базиса; смысл M7/M73 из образца неизвестен, они не выводятся.
+DESCRIPTION = "KDT Delta (*.NC)"
+FILE_EXTENSION = "NC"
+UNITS = MM
+END_OF_LINE = "[13][10]"
+FORMAT = [S|@|S|1.0]
+FORMAT = [F|#|F|1.0]
+FORMAT = [X|#|X|1.3]
+FORMAT = [Y|#|Y|1.3]
+FORMAT = [Z|#|Z|1.3]
+FORMAT = [I|@|I|1.3]
+FORMAT = [J|@|J|1.3]
+FORMAT = [XH|@|X|1.3]
+FORMAT = [YH|@|Y|1.3]
+FORMAT = [ZH|@|Z|1.3]
+FORMAT = [T|@||1.0]
+START = "[N] G53 Z-15.000"
+START = "[N] M129"
+START = "[N] M123"
+START = "[N] M125"
+START = "[N] G53 Z-15.000"
+START = "[N] G90 G54"
+START = "[N] M6 T[T]"
+START = "[N] M03 [S]"
+START = "[N] G43 H[T]"
+FIRST_RAPID_RATE_MOVE = "[N] G0 [X] [Y] [Z]"
+RAPID_RATE_MOVE = "[N] G0 [X] [Y] [Z]"
+FIRST_FEED_RATE_MOVE = "[N] G1 [X] [Y] [Z] [F]"
+FEED_RATE_MOVE = "[N] G1 [X] [Y] [Z] [F]"
+FIRST_CW_ARC_MOVE = "[N] G2 [X] [Y] [I] [J] [F]"
+CW_ARC_MOVE = "[N] G2 [X] [Y] [I] [J]"
+FIRST_CCW_ARC_MOVE = "[N] G3 [X] [Y] [I] [J] [F]"
+CCW_ARC_MOVE = "[N] G3 [X] [Y] [I] [J]"
+TOOLCHANGE = "[N] G0 [ZH]"
+TOOLCHANGE = "[N] M5"
+TOOLCHANGE = "[N] G53 Z-15.000"
+TOOLCHANGE = "[N] M6 T[T]"
+TOOLCHANGE = "[N] M03 [S]"
+TOOLCHANGE = "[N] G43 H[T]"
+END = "[N] G0 [ZH]"
+END = "[N] M5"
+END = "[N] G53 Z-15.000"
+END = "[N] G53 X0.000 Y0.000"
+END = "[N] M30"

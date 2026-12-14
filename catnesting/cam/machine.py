@@ -24,6 +24,7 @@ class Machine:
     clearance: float = 5.0
     notes: str = ""
     kind: str = "router"          # router — фрезерный станок с ЧПУ; saw_center — пильный центр
+    invert_y: bool = False        # Y отрицательный от начала (Delta/Базис: начало слева-сверху, Y уходит в минус)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -60,6 +61,8 @@ class Machine:
             y = sheet_h - y
         if self.origin == "c":
             x, y = x - sheet_w / 2, y - sheet_h / 2
+        if self.invert_y:
+            y = -y
         return x, y
 
 
@@ -88,6 +91,8 @@ def _table_geometry(m: "Machine", W: float, H: float):
     ox, oy = back(*org)
     ex = tuple(a - b for a, b in zip(back(org[0] + dx, org[1]), (ox, oy)))
     ey = tuple(a - b for a, b in zip(back(org[0], org[1] + dy), (ox, oy)))
+    if m.invert_y:
+        ey = (-ey[0], -ey[1])
     return (min(xs), min(ys), max(xs), max(ys)), (ox, oy), (ex, ey)
 
 
@@ -97,8 +102,10 @@ def presets_dir() -> str:
 
 
 def default_machines() -> list[Machine]:
-    return [Machine("KDT 2710", "h", "bl", "material", 2700, 2100),
-            Machine("Filato Optima", "v", "bl", "material", 2100, 2800),
+    return [Machine("KDT 2710", "h", "tl", "material", 2800, 2100, post="KDT-Delta-MM-Arcs-ATC.con", invert_y=True,
+                    notes="Delta/WoodSystem: начало слева-сверху, Y в минус (как в Базис)."),
+            Machine("Filato Optima", "v", "bl", "table", 2100, 2800, post="vanguard.con",
+                    notes="Syntec: Z=0 на столе, поверхность плиты = толщина."),
             Machine("Пильный центр", "h", "bl", "material", 3800, 2200, kind="saw_center",
                     notes="Заготовка под пильный центр: параметры и формат программы пока не заданы (см. ТЗ).")]
 

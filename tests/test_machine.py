@@ -147,3 +147,57 @@ def test_nest_origin_corners():
     assert out["br"][0] > 750 and out["br"][1] < 500
     assert out["tl"][0] < 750 and out["tl"][1] > 500
     assert out["tr"][0] > 750 and out["tr"][1] > 500
+
+
+def test_fit_arcs_no_giant_arc_on_offset_rectangle():
+    import numpy as np
+    from catnesting.cam.paths import Loop, default_path, paths_program
+    from catnesting.cam.post import Post
+    from catnesting.cam.tools import Tool
+    from catnesting.cam.machine import Machine
+    import glob
+    posts = glob.glob("catnesting/cam/posts/KDT-Delta*.con")
+    post = Post.from_file(posts[0])
+    pts = np.array([[10, 10], [610, 10], [610, 310], [10, 310]], float)
+    loop = Loop(1, 0, "outer", pts)
+    t = Tool(name="t", diameter=4, number=1, step_z=10, step_over=3, extra_depth=0.0, rpm=18000, feed=5000, plunge_feed=5000, plunge="ramp")
+    p = default_path(loop, t, 16.0, op="cut", depth=0)
+    m = Machine("T", "h", "tl", "material", 2800, 2100, invert_y=True)
+    txt, w = paths_program([p], post, "t", 2800, 2100, m, 50, 5)
+    import re
+    for ln in txt.splitlines():
+        if re.search(r"\bG[23]\b", ln):
+            nums = [abs(float(v)) for v in re.findall(r"[IJ](-?\d+\.?\d*)", ln)]
+            assert max(nums) <= 2.01, ln                     # только угловые дуги радиуса фрезы
+    assert not w
+
+
+def test_numbering_and_limit_warning():
+    from catnesting.cam.paths import Loop, default_path, paths_program
+    from catnesting.cam.post import Post
+    from catnesting.cam.tools import Tool
+    from catnesting.cam.machine import Machine
+    import glob, numpy as np
+    post = Post.from_file(glob.glob("catnesting/cam/posts/KDT-Delta*.con")[0])
+    pts = np.array([[2500, 100], [2900, 100], [2900, 300], [2500, 300]], float)
+    loop = Loop(1, 0, "outer", pts)
+    t = Tool(name="t", diameter=4, number=1, step_z=10, step_over=3, extra_depth=0.0, rpm=18000, feed=5000, plunge_feed=5000, plunge="ramp")
+    p = default_path(loop, t, 16.0, op="cut", depth=0)
+    txt, w = paths_program([p], post, "t", 3000, 2100, Machine("T", "h", "bl", "material", 2800, 2100), 50, 5)
+    assert txt.splitlines()[0].startswith("N10 ")
+    assert any("ВЫХОД ЗА РАБОЧЕЕ ПОЛЕ" in x for x in w)
+
+
+def test_z_ref_table_shifts_heights():
+    from catnesting.cam.paths import Loop, default_path, paths_program
+    from catnesting.cam.post import Post
+    from catnesting.cam.tools import Tool
+    from catnesting.cam.machine import Machine
+    import glob, re, numpy as np
+    post = Post.from_file(glob.glob("catnesting/cam/posts/vanguard*.con")[0])
+    pts = np.array([[100, 100], [300, 100], [300, 200], [100, 200]], float)
+    t = Tool(name="t", diameter=4, number=1, step_z=10, step_over=3, extra_depth=0.0, rpm=18000, feed=5000, plunge_feed=5000, plunge="ramp")
+    p = default_path(Loop(1, 0, "pocket", pts, depth=7.0), t, 16.0, op="pocket", depth=7.0)
+    txt, w = paths_program([p], post, "t", 1000, 500, Machine("S", "h", "bl", "table", 2800, 2100), 50, 5)
+    zs = [float(v) for v in re.findall(r"Z(-?\d+\.?\d*)", txt)]
+    assert min(zs) >= 8.9 and max(zs) == 50.0, (min(zs), max(zs))
