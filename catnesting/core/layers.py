@@ -4,6 +4,7 @@
   FK_16 / IK_16 / S_16     лицевая/изнаночная/торцевая сторона панели, число — толщина, мм
   Z_<диаметр>_<глубина>    отверстие: Z_8_12 — Ø8, глубина 12 (глубина = толщине — сквозное)
   NZ_<глубина>             паз / выборка неполной глубины: NZ_8 — глубина 8
+  VO_<глубина>             выборка по области (прямоугольник и т.п.): то же, что NZ_<глубина>
 Наши дополнения (синонимы и расширения):
   DRILL_<d>_D<глубина>     то же, что Z_<d>_<глубина>
   POCKET_D<глубина>        то же, что NZ_<глубина> (выборка площади)
@@ -46,7 +47,7 @@ def parse_layer(name: str) -> LayerOp:
     m = re.match(rf"^DRILL[_\-\s]{_N}$", u)
     if m:
         return LayerOp("drill", diameter=_f(m.group(1)))
-    m = re.match(rf"^NZ[_\-\s]{_N}$", u) or re.match(rf"^POCKET[_\-\s]D{_N}$", u)
+    m = re.match(rf"^(?:NZ|VO)[_\-\s]{_N}$", u) or re.match(rf"^POCKET[_\-\s]D{_N}$", u)
     if m:
         return LayerOp("pocket", depth=_f(m.group(1)))
     if u == "POCKET":

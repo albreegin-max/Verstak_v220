@@ -40,6 +40,11 @@ class Tool:
     @staticmethod
     def from_dict(d: dict) -> "Tool":
         names = {f.name for f in fields(Tool)}
+        if isinstance(d.get("plunge_feed"), str):                 # фреза, сохранённая версиями 0.2x–0.42 со сдвигом полей: чиним
+            d = dict(d)
+            d.update(number=1, rpm=d.get("number", 18000), feed=d.get("rpm", 12000), plunge_feed=d.get("feed", 12000),
+                     plunge=d["plunge_feed"], ramp_angle=d.get("plunge", 60.0), clockwise=d.get("ramp_angle", False),
+                     materials=d.get("clockwise") if isinstance(d.get("clockwise"), list) else ["ЛДСП", "МДФ", "Фанера"])
         t = Tool(**{k: v for k, v in d.items() if k in names})
         if t.kind not in KINDS:
             t.kind = "straight"
@@ -77,9 +82,9 @@ def save_groups(groups: list[str]):
 
 
 def default_tools() -> list[Tool]:
-    return [Tool("8мм АКУЛА (прямая)", "Концевые", "straight", 8, 32, 10, 6, 0.2, 1, 18000, 12000, 12000, "ramp"),
-            Tool("4мм компрессионная", "Концевые", "compression", 4, 22, 8, 3, 0.2, 2, 18000, 6000, 3000, "ramp"),
-            Tool("6мм прямая", "Концевые", "straight", 6, 25, 8, 4.5, 0.2, 3, 18000, 9000, 4000, "ramp")]
+    return [Tool("8мм АКУЛА (прямая)", "Концевые", "straight", 8, 32, 10, 6, 0.2, number=1, rpm=18000, feed=12000, plunge_feed=12000),
+            Tool("4мм компрессионная", "Концевые", "compression", 4, 22, 8, 3, 0.2, number=2, rpm=18000, feed=6000, plunge_feed=3000),
+            Tool("6мм прямая", "Концевые", "straight", 6, 25, 8, 4.5, 0.2, number=3, rpm=18000, feed=9000, plunge_feed=4000)]
 
 
 def load_tools(path: str | None = None) -> list[Tool]:

@@ -240,11 +240,12 @@ class ToolDialog(QDialog):
         return self._build()
 
     def _build(self) -> Tool:
-        t = Tool(self.name.text().strip() or "Фреза", self.group.currentText().strip() or "Концевые", self.kind.currentData(),
-                 self.dia.value(), self.cutlen.value(), self.stepz.value(), self.stepover.value(), self.extra.value(),
-                 self.num.value(), float(self.rpm.value()), self.feed.value() * 1000.0, self.pfeed.value() * 1000.0,
-                 self.plunge.currentData(), self.angle.value(), self.cw.currentIndex() == 1,
-                 [g for g, c in self.mats.items() if c.isChecked()])
+        t = Tool(name=self.name.text().strip() or "Фреза", group=self.group.currentText().strip() or "Концевые",
+                 kind=self.kind.currentData(), diameter=self.dia.value(), cut_length=self.cutlen.value(),
+                 step_z=self.stepz.value(), step_over=self.stepover.value(), extra_depth=self.extra.value(),
+                 number=self.num.value(), rpm=float(self.rpm.value()), feed=self.feed.value() * 1000.0,
+                 plunge_feed=self.pfeed.value() * 1000.0, plunge=self.plunge.currentData(), ramp_angle=self.angle.value(),
+                 clockwise=self.cw.currentIndex() == 1, materials=[g for g, c in self.mats.items() if c.isChecked()])
         t.machine = self.machine.currentData() or ""
         return t
 
@@ -854,8 +855,10 @@ class MachinePage(QWidget):
         for r in parse_tdb(p):
             if (r.name, r.diameter) in have:
                 continue
-            self.tools.append(Tool(r.name, r.group or "ArtCAM", "straight", r.diameter, max(25.0, 3 * r.diameter), r.step_z or 8,
-                                   r.diameter * 0.75, 0.2, len(self.tools) + 1, r.rpm or 18000, r.feed or 6000, r.plunge or 3000))
+            self.tools.append(Tool(name=r.name, group=r.group or "ArtCAM", kind="straight", diameter=r.diameter,
+                                   cut_length=max(25.0, 3 * r.diameter), step_z=r.step_z or 8, step_over=r.diameter * 0.75,
+                                   extra_depth=0.2, machine=self.cb_machine.currentText(), number=len(self.tools) + 1,
+                                   rpm=r.rpm or 18000, feed=r.feed or 6000, plunge_feed=r.plunge or 3000))
             n += 1
         save_tools(self.tools)
         self.refresh()

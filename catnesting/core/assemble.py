@@ -265,7 +265,7 @@ def build_parts(raw: RawDrawing, opts: ImportOptions | None = None) -> ImportRes
         import re as _re
         notes = []
         for ln in sorted(blind):
-            m = _re.match(r"(?i)^NZ[_\-\s](\d+(?:[.,]\d+)?)$", ln)
+            m = _re.match(r"(?i)^(?:NZ|VO)[_\-\s](\d+(?:[.,]\d+)?)$", ln)
             if m:
                 bevel = False
                 for bp in blind_paths:

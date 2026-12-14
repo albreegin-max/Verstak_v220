@@ -97,3 +97,25 @@ def test_view3d_math():
         X, Y = a * px + c * py + e, b * px + d * py + f
         assert x0 - 1e-6 <= X <= x1 + 1e-6 and y0 - 1e-6 <= Y <= y1 + 1e-6
     assert vm.nice_step(2700) in (200, 500, 250) and vm.nice_step(95) in (5, 10)
+
+
+def test_tool_roundtrip_and_repair():
+    from catnesting.cam.tools import Tool, default_tools
+    from dataclasses import asdict
+    for t in default_tools():
+        assert isinstance(t.feed, float) or isinstance(t.feed, int)
+        assert t.plunge == "ramp" and t.number in (1, 2, 3) and t.rpm == 18000
+    bad = {"name": "Фреза 4 мм", "group": "Концевые", "kind": "straight", "diameter": 4.0, "cut_length": 22, "step_z": 8,
+           "step_over": 3, "extra_depth": 0.2, "machine": "KDT", "number": 18000.0, "rpm": 12000.0, "feed": 12000.0,
+           "plunge_feed": "ramp", "plunge": 60.0, "ramp_angle": False, "clockwise": ["МДФ"]}
+    t = Tool.from_dict(bad)
+    assert t.rpm == 18000 and t.feed == 12000 and t.plunge == "ramp" and t.ramp_angle == 60.0 and t.materials == ["МДФ"]
+    assert isinstance(t.plunge_feed, float) and t.machine == "KDT"
+
+
+def test_layer_vo_is_pocket():
+    from catnesting.core.layers import parse_layer
+    from catnesting.core.model import blind_layers
+    op = parse_layer("VO_4")
+    assert op.kind == "pocket" and op.depth == 4
+    assert "VO_4" in blind_layers(["FK_6", "VO_4", "Z_10_6"])
