@@ -420,6 +420,8 @@ def path_warnings(p: CamPath) -> list[str]:
         w.append("Врезание по спирали пока выполняется как наклон зигзагом.")
     if p.contour() is None:
         w.append(f"«{p.name}»: фреза Ø{p.tool.diameter:g} не помещается в контур — траектория не построена.")
+    if (p.op == "pocket" or (p.op == "drill" and p.depth_value > 0)) and p.tool.step_over > p.tool.diameter * 1.001:
+        w.append(f"«{p.name}»: шаг выборки {p.tool.step_over:g} мм больше диаметра фрезы Ø{p.tool.diameter:g} — между проходами останутся гребни.")
     return w
 
 

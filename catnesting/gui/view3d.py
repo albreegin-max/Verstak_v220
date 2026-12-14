@@ -1,4 +1,5 @@
-"""3D-вид ЧПУ: стол станка, плита с текстурой и толщиной, из неё вычитается след фрезы (симуляция), оси X Y Z и шкалы.
+"""3D-вид ЧПУ: стол станка, плита-тело (многоугольники: верхняя грань, стенки резов, дно выборок), оси X Y Z и шкалы.
+Модель строится в cam/solid.py: объём плиты минус пятно контакта фрезы по траекториям.
 Рисуется QPainter'ом (ортографическая аксонометрия), без OpenGL: работает везде. Вращение — как в 3ds Max."""
 from __future__ import annotations
 
@@ -7,10 +8,10 @@ import time
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPen, QPolygonF, QTransform
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF, QTransform
 from PySide6.QtWidgets import QApplication, QCheckBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from ..cam import sim as simmod
+from ..cam import solid as solidmod
 from ..cam import view3d_math as vm
 
 COL_X, COL_Y, COL_Z = QColor(226, 84, 72), QColor(104, 200, 92), QColor(78, 140, 232)
@@ -35,22 +36,6 @@ def _wood(h: int, w: int) -> np.ndarray:
     return np.clip(v[..., None] * base, 0, 255).astype(np.uint8)
 
 
-def _layer_image(h: np.ndarray, tex: np.ndarray, z: float, thick: float, first: bool) -> QImage:
-    """Срез плиты на высоте z: где материал есть (h ≥ z) — текстура, чем глубже, тем темнее; края слегка затемнены."""
-    mask = (h > 0.01) if first else (h >= z - 1e-3)
-    shade = 0.58 + 0.42 * (z / max(thick, 1e-6))
-    rgb = tex.astype(np.float32) * shade
-    inner = mask.copy()
-    inner[1:-1, 1:-1] = mask[1:-1, 1:-1] & mask[:-2, 1:-1] & mask[2:, 1:-1] & mask[1:-1, :-2] & mask[1:-1, 2:]
-    edge = mask & ~inner
-    rgb[edge] *= 0.62
-    out = np.zeros(h.shape + (4,), np.uint8)
-    out[..., :3] = np.clip(rgb, 0, 255).astype(np.uint8)
-    out[..., 3] = np.where(mask, 255, 0).astype(np.uint8)
-    out = np.ascontiguousarray(out)
-    return QImage(out.data, out.shape[1], out.shape[0], out.shape[1] * 4, QImage.Format_RGBA8888).copy()
-
-
 class Canvas3D(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -62,9 +47,10 @@ class Canvas3D(QWidget):
         self.az, self.el = 35.0, 30.0
         self.zoom = 0.2
         self.pan = QPointF(0, 0)
-        self.layers: list = []            # [(z, QImage)] полное разрешение
-        self.layers_lo: list = []         # половинное — для вращения
-        self.sim = None
+        self.solid = None                 # cam.solid.Solid
+        self.prep = {}                    # {"hi"/"lo": подготовленная геометрия в координатах сцены}
+        self.tex = None                   # QImage текстуры верхней грани
+        self.tex_s = 1.0                  # пикселей текстуры на мм листа
         self.show_paths = False
         self.rings: list = []             # траектории для показа: список ломаных в координатах листа
         self._drag = None
@@ -187,22 +173,9 @@ class Canvas3D(QWidget):
         while gy <= y1 + 1e-6:
             p.drawLine(self._P(x0, gy, 0), self._P(x1, gy, 0))
             gy += step
-        # плита: срезы снизу вверх (аффинное отображение изображения на плоскость z)
-        layers = self.layers_lo if (self._busy and self.layers_lo) else self.layers
-        if layers and self.sim is not None:
-            s = self.sim.s * (0.5 if layers is self.layers_lo else 1.0)
-            a, b, c, d, e, f = vm.sheet_affine(m, self.sw, self.sh)
-            p.setRenderHint(QPainter.SmoothPixmapTransform, not self._busy)
-            for z, img in layers:
-                def S(u, v):
-                    xs, ys = u / s, v / s
-                    return self._P(a * xs + c * ys + e, b * xs + d * ys + f, z)
-                p0, p1, p2 = S(0, 0), S(1, 0), S(0, 1)
-                t = QTransform(p1.x() - p0.x(), p1.y() - p0.y(), p2.x() - p0.x(), p2.y() - p0.y(), p0.x(), p0.y())
-                p.save()
-                p.setTransform(t, False)
-                p.drawImage(0, 0, img)
-                p.restore()
+        # плита-тело
+        if self.solid is not None and self.prep:
+            self._paint_solid(p, m)
             if self.show_paths and self.rings:
                 p.setPen(QPen(QColor(40, 160, 220, 200), 1))
                 for ring in self.rings:
@@ -215,6 +188,146 @@ class Canvas3D(QWidget):
         p.setPen(sub)
         self._text(p, QPointF(10, self.height() - 10), "ЛКМ — вращать · Shift+ЛКМ / СКМ / ПКМ — сдвиг · колесо — масштаб · двойной клик — сброс", sub, size=10)
         p.end()
+
+    # ---------- тело плиты
+    def set_solid(self, sol, tex: QImage, tex_s: float):
+        """Готовит геометрию тела для рисования: два уровня детализации, всё в координатах сцены."""
+        self.solid, self.tex, self.tex_s = sol, tex, tex_s
+        m = self.machine
+        a, b, c, d, e, f = vm.sheet_affine(m, sol.width, sol.height)
+        M = np.array([[a, c], [b, d]], float)
+        off = np.array([e, f], float)
+
+        def to_scene(q):
+            return q @ M.T + off
+
+        def segs(loops_sheet):
+            S0, S1, N = [], [], []
+            for q in loops_sheet:
+                nxt = np.roll(q, -1, axis=0)
+                dv = nxt - q
+                nrm = np.column_stack([-dv[:, 1], dv[:, 0]])                       # слева — воздух
+                ln = np.hypot(nrm[:, 0], nrm[:, 1])
+                ok = ln > 1e-9
+                S0.append(to_scene(q[ok]))
+                S1.append(to_scene(nxt[ok]))
+                N.append(nrm[ok] / ln[ok, None] @ M.T)
+            if not S0:
+                z = np.zeros((0, 2))
+                return z, z, z
+            return np.vstack(S0), np.vstack(S1), np.vstack(N)
+
+        rect = np.array([[0, 0], [0, sol.height], [sol.width, sol.height], [sol.width, 0]], float)   # по часовой: воздух снаружи слева
+        self.prep = {}
+        for name, tol in (("hi", 0.0), ("lo", 0.5)):
+            lv = []
+            for L in sol.levels:
+                loops = [solidmod.simplify_loop(q, tol) if tol > 0 else q for q in L.loops]
+                lv.append({"z": L.z, "loops": [to_scene(q) for q in loops], "segs": segs(loops)})
+            self.prep[name] = {"levels": lv, "rect": to_scene(rect), "rect_segs": segs([rect])}
+        self.update()
+
+    def _proj(self, X, Y, Z):
+        a, e = math.radians(self.az), math.radians(self.el)
+        ca, sa, ce, se = math.cos(a), math.sin(a), math.cos(e), math.sin(e)
+        xr = X * ca - Y * sa
+        yr = X * sa + Y * ca
+        sy = Z * ce + yr * se
+        return self.width() / 2 + self.pan.x() + xr * self.zoom, self.height() / 2 + self.pan.y() - sy * self.zoom, yr
+
+    def _tex_brush(self, z: float, dark: int = 0):
+        """Текстура плиты, наложенная на горизонтальную плоскость высоты z (аффинно)."""
+        m, s = self.machine, self.tex_s
+        a, b, c, d, e, f = vm.sheet_affine(m, self.sw, self.sh)
+        def S(u, v):
+            xs, ys = u / s, v / s
+            return self._P(a * xs + c * ys + e, b * xs + d * ys + f, z)
+        p0, p1, p2 = S(0, 0), S(1, 0), S(0, 1)
+        br = QBrush(self.tex)
+        br.setTransform(QTransform(p1.x() - p0.x(), p1.y() - p0.y(), p2.x() - p0.x(), p2.y() - p0.y(), p0.x(), p0.y()))
+        return br
+
+    def _path(self, loops_scene, z):
+        path = QPainterPath()
+        path.setFillRule(Qt.OddEvenFill)
+        for q in loops_scene:
+            if len(q) < 3:
+                continue
+            sx, sy, _ = self._proj(q[:, 0], q[:, 1], z)
+            path.addPolygon(QPolygonF([QPointF(x, y) for x, y in zip(sx.tolist(), sy.tolist())]))
+            path.closeSubpath()
+        return path
+
+    def _walls(self, p, seg, z0, z1, busy):
+        S0, S1, N = seg
+        if len(S0) == 0 or z1 - z0 < 1e-6:
+            return
+        a, e = math.radians(self.az), math.radians(self.el)
+        ca, sa, ce = math.cos(a), math.sin(a), math.cos(e)
+        nyr = N[:, 0] * sa + N[:, 1] * ca
+        vis = (-nyr * ce) > 1e-3
+        if not vis.any():
+            return
+        idx = np.nonzero(vis)[0]
+        x0, y0 = S0[idx, 0], S0[idx, 1]
+        x1, y1 = S1[idx, 0], S1[idx, 1]
+        ax, ay, yra = self._proj(x0, y0, z0)
+        bx, by, yrb = self._proj(x1, y1, z0)
+        cx, cy, _ = self._proj(x1, y1, z1)
+        dx, dy, _ = self._proj(x0, y0, z1)
+        W, H = self.width(), self.height()
+        xs = np.stack([ax, bx, cx, dx])
+        ys = np.stack([ay, by, cy, dy])
+        on = (xs.max(0) > -20) & (xs.min(0) < W + 20) & (ys.max(0) > -20) & (ys.min(0) < H + 20)
+        if not on.any():
+            return
+        k = np.nonzero(on)[0]
+        order = k[np.argsort(-(yra[k] + yrb[k]))]                               # дальние — первыми
+        light = np.clip(-nyr[idx], 0.0, 1.0)
+        bins = np.minimum((light * 15.99).astype(int), 15)
+        base = (176, 134, 82)
+        cols = []
+        for q in range(16):
+            sh = 0.38 + 0.62 * (q + 0.5) / 16.0
+            cols.append(QColor(int(base[0] * sh), int(base[1] * sh), int(base[2] * sh)))
+        last = -1
+        for j in order.tolist():
+            q = int(bins[j])
+            if q != last:
+                p.setBrush(QBrush(cols[q]))
+                p.setPen(QPen(cols[q], 0.8))
+                last = q
+            p.drawPolygon(QPolygonF([QPointF(ax[j], ay[j]), QPointF(bx[j], by[j]), QPointF(cx[j], cy[j]), QPointF(dx[j], dy[j])]))
+
+    def _paint_solid(self, p, m):
+        sol = self.solid
+        T = sol.thickness
+        busy = self._busy
+        pr = self.prep["lo" if busy else "hi"]
+        p.setRenderHint(QPainter.Antialiasing, not busy)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, not busy)
+        # боковые грани листа
+        self._walls(p, pr["rect_segs"], 0.0, T, busy)
+        prev = None
+        for lv in pr["levels"]:
+            z = lv["z"]
+            if z > 0.01:                                                       # дно выборки: область уровня минус более глубокие
+                path = self._path(lv["loops"] + (prev["loops"] if prev else []), z)
+                p.setPen(Qt.NoPen)
+                p.setBrush(self._tex_brush(z))
+                p.drawPath(path)
+                p.setBrush(QColor(0, 0, 0, 70))
+                p.drawPath(path)
+            self._walls(p, lv["segs"], z, T, busy)
+            prev = lv
+        top_loops = [pr["rect"]] + (pr["levels"][-1]["loops"] if pr["levels"] else [])
+        path = self._path(top_loops, T)
+        p.setPen(Qt.NoPen)
+        p.setBrush(self._tex_brush(T))
+        p.drawPath(path)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(60, 42, 24, 150), 1))
+        p.drawPath(path)
 
     def _rulers(self, p, m, x0, y0, x1, y1, txt, sub):
         fx, fy = vm.flips(m)
@@ -246,7 +359,7 @@ class Canvas3D(QWidget):
         mid_y = self._P(x1, (y0 + y1) / 2, 0)
         self._text(p, mid_y, f"Y {m.table_y:g} мм", sub, dx=10, dy=4, size=11)
         # толщина плиты — шкала по вертикали у ближнего угла листа
-        if self.sim is not None:
+        if self.solid is not None:
             self._text(p, self._P(x1, y0, self.thick), f"{self.thick:g} мм", sub, dx=8, dy=0, size=10)
 
     def _axes(self, p, m, x0, y0, x1, y1):
@@ -331,19 +444,17 @@ class View3D(QWidget):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             t0 = time.time()
-            r = simmod.simulate(sw, sh, max(thick, 1.0), paths)
-            tex = _wood(*r.h.shape)
-            levels = simmod.slice_levels(r, step_mm=max(1.0, thick / 14.0))
-            layers = [(z, _layer_image(r.h, tex, z, r.thickness, i == 0)) for i, z in enumerate(levels)]
-            lo_h, lo_tex = r.h[::2, ::2], tex[::2, ::2]
-            lo = [(z, _layer_image(lo_h, lo_tex, z, r.thickness, i == 0)) for i, z in enumerate(levels)]
-            self.cv.sim, self.cv.layers, self.cv.layers_lo = r, layers, lo
+            sol = solidmod.build_solid(sw, sh, max(thick, 1.0), paths)
+            ts = min(1.0, 2400.0 / max(sw, sh))
+            tex = _wood(max(1, int(sh * ts)), max(1, int(sw * ts)))
+            timg = QImage(np.ascontiguousarray(tex).data, tex.shape[1], tex.shape[0], tex.shape[1] * 3, QImage.Format_RGB888).copy()
+            self.cv.set_solid(sol, timg, ts)
             self.cv.rings = []
             for pth in paths:
                 if pth.enabled:
                     self.cv.rings += [q for q in (pth.contours(None) or [])]
             self._built = self._sig
-            self.lb.setText(f"Плита {sw:g}×{sh:g}×{thick:g} мм · траекторий {sum(1 for x in paths if x.enabled)} · расчёт {time.time() - t0:.1f} с")
+            self.lb.setText(f"Плита {sw:g}×{sh:g}×{thick:g} мм · траекторий {sum(1 for x in paths if x.enabled)} · модель {time.time() - t0:.1f} с · {sol.stats()}")
         finally:
             QApplication.restoreOverrideCursor()
         self.cv.update()
