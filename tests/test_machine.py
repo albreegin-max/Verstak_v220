@@ -201,3 +201,14 @@ def test_z_ref_table_shifts_heights():
     txt, w = paths_program([p], post, "t", 1000, 500, Machine("S", "h", "bl", "table", 2800, 2100), 50, 5)
     zs = [float(v) for v in re.findall(r"Z(-?\d+\.?\d*)", txt)]
     assert min(zs) >= 8.9 and max(zs) == 50.0, (min(zs), max(zs))
+
+
+def test_sheet_rotation_adapts_to_sheet_side():
+    from catnesting.cam.machine import Machine
+    v = Machine("F", "v", "bl", "table", 2070, 2800)
+    h = Machine("K", "h", "tl", "material", 2800, 2070)
+    for w, hh in ((2800, 2070), (2070, 2800)):
+        assert v.sheet_fits(w, hh) and h.sheet_fits(w, hh)
+    assert v.rotated(2800, 2070) and not v.rotated(2070, 2800)
+    assert h.rotated(2070, 2800) and not h.rotated(2800, 2070)
+    assert v.to_machine_xy(0, 0, 2070, 2800) == (0, 0)

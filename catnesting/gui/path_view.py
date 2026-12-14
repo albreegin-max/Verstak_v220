@@ -133,7 +133,7 @@ class PathView(QGraphicsView):
         self._hl_items = []
         self.set_highlight(getattr(self, "hl_ks", []), scroll=False)
         self.sc.setSceneRect(self.fit_rect.adjusted(-200, -200, 200, 200))
-        orient = getattr(machine, "orientation", "h")
+        orient = self._rot(machine)
         if not keep_view or not self._fitted or orient != getattr(self, "_fit_orient", orient):
             self.fit()
 
@@ -221,10 +221,13 @@ class PathView(QGraphicsView):
             b.setZValue(-4)
             self.sc.addItem(b)
 
+    def _rot(self, m) -> bool:
+        return bool(m is not None and m.rotated(self.sheet_w, self.sheet_h))
+
     def _base_transform(self):
         """Вид «как у станка»: горизонтальный — X вправо, Y вверх; вертикальный — лист повёрнут так, что X станка вправо, Y станка вверх."""
         from PySide6.QtGui import QTransform
-        if getattr(getattr(self, "machine", None), "orientation", "h") == "v":
+        if self._rot(getattr(self, "machine", None)):
             return QTransform(0, -1, -1, 0, 0, 0)       # ось X листа — вверх, ось Y листа — влево
         return QTransform(1, 0, 0, -1, 0, 0)
 
@@ -238,7 +241,7 @@ class PathView(QGraphicsView):
         self.scale(f, f)
         self.centerOn(r.center())
         self._fitted = True
-        self._fit_orient = getattr(getattr(self, "machine", None), "orientation", "h")
+        self._fit_orient = self._rot(getattr(self, "machine", None))
 
     def _vis(self, l) -> bool:
         return self.show_kind.get(l.kind, True) and l.layer not in self.hidden_layers

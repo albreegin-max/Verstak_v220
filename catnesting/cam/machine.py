@@ -41,9 +41,16 @@ class Machine:
             m.z_ref = "material"
         return m
 
+    def rotated(self, sheet_w: float, sheet_h: float) -> bool:
+        """Надо ли повернуть лист на 90°: длинная сторона листа ложится вдоль длинной оси стола
+        (горизонтальный стол — вдоль X, вертикальный — вдоль Y). Лист можно задать любой стороной — подстроимся."""
+        if self.orientation == "v":
+            return sheet_w > sheet_h
+        return sheet_h > sheet_w
+
     def sheet_fits(self, sheet_w: float, sheet_h: float) -> bool:
         """Помещается ли лист в рабочее поле станка (в вертикальной ориентации лист повёрнут на 90°)."""
-        wr, hr = (sheet_h, sheet_w) if self.orientation == "v" else (sheet_w, sheet_h)
+        wr, hr = (sheet_h, sheet_w) if self.rotated(sheet_w, sheet_h) else (sheet_w, sheet_h)
         return self.table_x >= wr - 0.5 and self.table_y >= hr - 0.5
 
     def table_geometry(self, sheet_w: float, sheet_h: float):
@@ -53,7 +60,7 @@ class Machine:
         """Координаты точки листа (начало слева-внизу, X вдоль длины листа) → координаты станка с учётом ориентации стола и начала отсчёта.
         Лист кладётся по горизонтальному столу длинной стороной вдоль X; при вертикальной ориентации оси меняются местами
         (поворот на 90° против часовой, как лист лежит на столе Filato)."""
-        if self.orientation == "v":
+        if self.rotated(sheet_w, sheet_h):
             x, y, sheet_w, sheet_h = sheet_h - y, x, sheet_h, sheet_w
         if self.origin in ("br", "tr"):
             x = sheet_w - x
@@ -69,7 +76,7 @@ class Machine:
 def _table_geometry(m: "Machine", W: float, H: float):
     """Рабочее поле станка и его начало координат в координатах листа (начало слева-внизу, X вдоль длины листа).
     -> (x0, y0, x1, y1), (ox, oy), (ex, ey) — единичные направления осей станка X и Y."""
-    v = m.orientation == "v"
+    v = m.rotated(W, H)
     Wr, Hr = (H, W) if v else (W, H)
     TX, TY = m.table_x, m.table_y
     o = m.origin

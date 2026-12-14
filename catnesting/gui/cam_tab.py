@@ -776,7 +776,7 @@ class MachinePage(QWidget):
                f"Начало: {ORIGINS[m.origin]} · Z: {Z_REFS[m.z_ref]}<br><i>Вид повёрнут как у станка: X вправо, Y вверх.</i>")
         if W and H and not m.sheet_fits(W, H):
             txt += (f"<br><span style='color:#ff6b5a'><b>⚠ Лист {W:g}×{H:g} не помещается в поле станка</b> "
-                    f"({'повёрнут на 90°' if m.orientation == 'v' else 'не повёрнут'}). Проверьте ориентацию и размеры в «Станки…».</span>")
+                    f"({'повёрнут на 90°' if m.rotated(W, H) else 'не повёрнут'}). Проверьте ориентацию и размеры в «Станки…».</span>")
         self.lb_machine.setText(txt)
         self.lb_mname.setText(m.name)
 
