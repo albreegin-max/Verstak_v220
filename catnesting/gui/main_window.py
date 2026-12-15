@@ -300,9 +300,9 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._placeholder("Чертежи",
                                                "Чертежи и карты: габариты, спецификации, карты сверловки, печать.\n"
                                                "Раздел в разработке — пока здесь пусто."))
-        self.stack.addWidget(self._placeholder("Эскизы",
-                                               "Модуль черчения и эскизов (как в Corel и AutoCAD): линии, дуги, размеры, слои, правка контуров деталей.\n"
-                                               "Раздел в разработке — пока здесь пусто."))
+        from .sketch_tab import SketchTab
+        self.sketch_tab = SketchTab(self._sketch_to_layout)
+        self.stack.addWidget(self.sketch_tab)
         self.stack.addWidget(split)
         from .cam_tab import CamTab
         self.cam_tab = CamTab(self._cam_context)
@@ -1669,6 +1669,19 @@ class MainWindow(QMainWindow):
             " " + T("Материал по толщине слоя") + f": {by_thick}." if by_thick else ""))
         if errors:
             QMessageBox.warning(self, "Не все файлы загружены", "\n".join(errors[:15]))
+
+    def _sketch_to_layout(self, raw, name: str):
+        """Эскиз -> деталь в списке раскладки (как импортированный файл)."""
+        try:
+            self._sync_options()
+            sf_new = self.project.add_raw(raw, None)
+            by = self._material_by_thickness(sf_new)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Эскиз → раскладка", f"Не удалось добавить деталь: {exc}")
+            return
+        self.refresh_all()
+        self.maintabs.setCurrentIndex(3)
+        self.statusBar().showMessage(f"Эскиз «{name}» добавлен в список деталей." + (" Материал подобран по толщине слоя." if by else ""))
 
     def import_spec(self):
         """Спецификация БАЗИС («Детали для раскроя»): количество, материал, кромка по сторонам — по размерам деталей чертежей."""
