@@ -72,3 +72,45 @@ def test_dxf_roundtrip_and_to_raw(tmp_path):
     from catnesting.core.assemble import build_parts
     res = build_parts(sk.to_raw())
     assert res.groups and abs(res.groups[0].width - 200) < 0.1
+
+
+def test_boolean_ops_in_sketch_and_groups():
+    sk = Sketch()
+    a = sk.add(rect_entity(0, 0, 100, 100))
+    b = sk.add(rect_entity(50, 50, 150, 150))
+    n, msg = sk.boolean("inter", [a.id, b.id], keep_sources=True)
+    assert n == 1 and len(sk.entities) == 3
+    n, _ = sk.boolean("diff", [a.id, b.id])
+    assert n == 1 and len(sk.entities) == 2                     # b и результат (a съеден)
+    c = sk.add(rect_entity(0, 0, 10, 10)); d = sk.add(rect_entity(20, 0, 30, 10))
+    assert sk.combine_objects([c.id, d.id]) == 2
+    assert sk.group_ids([c.id]) == {c.id, d.id}
+    assert sk.ungroup([c.id]) == 2 and not c.group
+
+
+def test_node_editing():
+    e = Entity("poly", "FK_16", [(0, 0), (100, 0), (100, 50)], [0.0, 0.0, 0.0], False)
+    i = e.insert_node(50, 2)
+    assert i == 1 and e.pts[1][0] == 50 and abs(e.pts[1][1]) < 1e-6
+    e.set_node(1, (50, 10))
+    assert e.pts[1] == (50.0, 10.0)
+    assert e.delete_node(1) and len(e.pts) == 3
+    assert e.cycle_bulge(0) and abs(e.bulges[0] - 0.4142) < 1e-9
+    c = Entity("circle", "Z_8_10", [(10, 10)], r=4)
+    c.set_node(1, (10, 20))
+    assert abs(c.r - 10) < 1e-9
+    ln = Entity("line", "FK_16", [(0, 0), (10, 0)])
+    assert ln.insert_node(5, 0) == 1 and ln.kind == "poly"
+
+
+def test_blind_report_and_retarget():
+    sk = Sketch()
+    sk.add(Entity("circle", "Z_8_10", [(0, 0)], r=4))
+    sk.add(Entity("circle", "Z_8_16", [(20, 0)], r=4))
+    sk.add(rect_entity(0, 0, 10, 10, "FK_16"))
+    r = sk.blind_report(16, 10)
+    assert any("Z_8_10" in x and "СКВОЗНОЙ" in x for x in r)
+    assert any("FK_16" in x for x in r)
+    r2 = sk.blind_report(16, 19)
+    assert any("Z_8_16" in x and "ГЛУХОЙ" in x for x in r2)
+    assert sk.retarget_thickness(19) == 1 and any(e.layer == "FK_19" for e in sk.entities)

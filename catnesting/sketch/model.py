@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ..core.geometry import EllipseSeg, LineSeg, arc_seg, bulge_seg, circle_seg, mat_rotate, mat_translate, apply_mat
+from . import path as bzpath
+from ..core.geometry import CubicSeg, EllipseSeg, LineSeg, arc_seg, bulge_seg, circle_seg, mat_rotate, mat_translate, apply_mat
 from ..core.layers import parse_layer
 from ..core.model import Path, RawDrawing
 
@@ -25,9 +26,126 @@ class Entity:
     a0: float = 0.0                # arc: углы, градусы, против часовой
     a1: float = 0.0
     id: int = 0
+    name: str = ""                 # пользовательское имя объекта
+    group: int = 0                 # «объединённый» объект (Corel: Combine) — выбирается целиком
+    bz: list = field(default_factory=list)       # kind == "path": узлы с ручками (sketch/path.py)
+
+    def title(self) -> str:
+        if self.name:
+            return self.name
+        base = {"line": "Линия", "circle": "Окружность", "arc": "Дуга", "path": "Кривая"}.get(self.kind)
+        if base is None:
+            base = "Контур" if self.closed else "Полилиния"
+        return f"{base} {self.id}"
+
+    # ------------------------------------------------------------ узлы (как «Форма» в Corel)
+    def nodes(self) -> list:
+        if self.kind in ("line", "poly"):
+            return [tuple(p) for p in self.pts]
+        if self.kind == "circle":
+            c = self.pts[0]
+            return [tuple(c), (c[0] + self.r, c[1])]
+        s = self.segments()[0]
+        return [tuple(s.start()), tuple(s.end()), tuple(self.pts[0])]
+
+    def set_node(self, i: int, pt) -> None:
+        x, y = float(pt[0]), float(pt[1])
+        if self.kind in ("line", "poly"):
+            self.pts[i] = (x, y)
+        elif self.kind == "circle":
+            c = self.pts[0]
+            if i == 0:
+                self.pts[0] = (x, y)
+            else:
+                self.r = max(1e-6, math.hypot(x - c[0], y - c[1]))
+        else:
+            c = self.pts[0]
+            if i == 2:
+                self.pts[0] = (x, y)
+            else:
+                a = math.degrees(math.atan2(y - c[1], x - c[0])) % 360.0
+                if i == 0:
+                    self.a0 = a
+                else:
+                    self.a1 = a
+
+    def insert_node(self, x: float, y: float) -> int:
+        """Вставить узел на ближайшем сегменте. Линия становится полилинией. Возвращает индекс нового узла или -1."""
+        if self.kind == "line":
+            self.kind, self.closed = "poly", False
+            self.bulges = [0.0, 0.0]
+        if self.kind != "poly":
+            return -1
+        n = len(self.pts)
+        bl = list(self.bulges) + [0.0] * (n - len(self.bulges))
+        P = [np.asarray(p, float) for p in self.pts]
+        best, bi, bpt, bt = 1e18, -1, None, 0.0
+        for i in range(n if self.closed else n - 1):
+            sg = bulge_seg(P[i], P[(i + 1) % n], bl[i])
+            o = sg.flatten(0.05)
+            a, b = o[:-1], o[1:]
+            ab = b - a
+            L2 = np.maximum((ab ** 2).sum(1), 1e-12)
+            t = np.clip(((np.array([x, y]) - a) * ab).sum(1) / L2, 0, 1)
+            proj = a + t[:, None] * ab
+            d = np.hypot(proj[:, 0] - x, proj[:, 1] - y)
+            k = int(d.argmin())
+            if d[k] < best:
+                best, bi, bpt = float(d[k]), i, proj[k]
+                bt = (k + t[k]) / len(ab)                     # доля вдоль сегмента (по числу звеньев)
+        if bi < 0:
+            return -1
+        b0 = bl[bi]
+        if abs(b0) > 1e-12:
+            th = 4 * math.atan(b0)
+            b1, b2 = math.tan(th * bt / 4), math.tan(th * (1 - bt) / 4)
+        else:
+            b1 = b2 = 0.0
+        self.pts.insert(bi + 1, (float(bpt[0]), float(bpt[1])))
+        bl[bi] = b1
+        bl.insert(bi + 1, b2)
+        self.bulges = bl
+        return bi + 1
+
+    def delete_node(self, i: int) -> bool:
+        if self.kind != "poly":
+            return False
+        if len(self.pts) <= (3 if self.closed else 2):
+            return False
+        bl = list(self.bulges) + [0.0] * (len(self.pts) - len(self.bulges))
+        del self.pts[i]
+        prev = (i - 1) % len(bl)
+        del bl[i]
+        bl[prev % len(bl)] = 0.0 if prev < len(bl) else 0.0
+        self.bulges = bl
+        return True
+
+    def cycle_bulge(self, i: int) -> bool:
+        """Сегмент, начинающийся в узле i: прямой → дуга → дуга в другую сторону → прямой."""
+        if self.kind == "line":
+            self.kind, self.closed, self.bulges = "poly", False, [0.0, 0.0]
+        if self.kind != "poly":
+            return False
+        bl = list(self.bulges) + [0.0] * (len(self.pts) - len(self.bulges))
+        if i >= len(self.pts) - (0 if self.closed else 1):
+            return False
+        bl[i] = {0: 0.4142, 1: -0.4142}.get(0 if abs(bl[i]) < 1e-9 else (1 if bl[i] > 0 else 2), 0.0)
+        self.bulges = bl
+        return True
 
     # ------------------------------------------------------------ геометрия
+    def to_path(self) -> bool:
+        """Превратить в кривую с узлами (геометрия сохраняется). Нужна для правки узлов и ручек."""
+        if self.kind == "path":
+            return False
+        self.bz = bzpath.from_segments(self.segments(), self.is_closed())
+        self.closed = self.is_closed()
+        self.kind, self.pts, self.bulges, self.r = "path", [], [], 0.0
+        return True
+
     def segments(self) -> list:
+        if self.kind == "path":
+            return bzpath.segments(self.bz, self.closed)
         P = [np.asarray(p, float) for p in self.pts]
         if self.kind == "line":
             return [LineSeg(P[0], P[1])]
@@ -51,7 +169,7 @@ class Entity:
         return np.vstack([segs[0].flatten(tol)] + [s.flatten(tol)[1:] for s in segs[1:]])
 
     def is_closed(self) -> bool:
-        return self.kind == "circle" or (self.kind == "poly" and self.closed)
+        return self.kind == "circle" or (self.kind in ("poly", "path") and self.closed)
 
     def bbox(self):
         o = self.outline()
@@ -62,6 +180,8 @@ class Entity:
     def snap_points(self) -> list:
         """Характерные точки: концы, середины, центры, квадранты."""
         out = []
+        if self.kind == "path":
+            return [tuple(nd.p) for nd in self.bz]
         if self.kind == "line":
             a, b = (np.asarray(p, float) for p in self.pts)
             out += [tuple(a), tuple(b), tuple((a + b) / 2)]
@@ -95,6 +215,9 @@ class Entity:
         """Аффинное преобразование без перекоса: перенос, поворот, зеркало (det<0), равномерный масштаб."""
         e = copy.deepcopy(self)
         e.pts = [tuple(apply_mat(m, np.asarray(p, float))) for p in self.pts]
+        if self.kind == "path":
+            bzpath.transform(e.bz, m)
+            return e
         det = float(m[0, 0] * m[1, 1] - m[0, 1] * m[1, 0])
         sc = math.sqrt(abs(det))
         if self.kind in ("circle", "arc"):
@@ -315,6 +438,105 @@ class Sketch:
         bs = [e.bbox() for e in self.entities]
         return min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs)
 
+    # ------------------------------------------------------------ как в Corel: Объединить / Слияние / Вычитание / Пересечение
+    def group_ids(self, ids) -> set:
+        """Расширить выбор до целых объединённых объектов."""
+        ids = set(ids)
+        gs = {e.group for e in self.entities if e.id in ids and e.group}
+        return ids | {e.id for e in self.entities if e.group and e.group in gs}
+
+    def combine_objects(self, ids) -> int:
+        """Объединить выбранное в один объект (группа): выбирается и двигается целиком, вложенные контуры — дыры."""
+        sel = [e for e in self.entities if e.id in set(ids)]
+        if len(sel) < 2:
+            return 0
+        self.snapshot()
+        g = max([e.group for e in self.entities] + [0]) + 1
+        for e in sel:
+            e.group = g
+        return len(sel)
+
+    def ungroup(self, ids) -> int:
+        sel = [e for e in self.entities if e.id in self.group_ids(ids)]
+        if sel:
+            self.snapshot()
+            for e in sel:
+                e.group = 0
+        return len(sel)
+
+    def _region(self, e: Entity):
+        from .boolean import ccw
+        o = e.outline(0.02)
+        if len(o) > 1 and float(np.hypot(*(o[0] - o[-1]))) < 1e-9:
+            o = o[:-1]
+        return [ccw(o)] if len(o) >= 3 else []
+
+    def boolean(self, op: str, ids_ordered, keep_sources: bool = False) -> tuple[int, str]:
+        """op: union | diff | inter. ids_ordered — в порядке выбора: при вычитании из первого вычитаются остальные.
+        Возвращает (сколько контуров создано, сообщение)."""
+        from .boolean import combine
+        ents = [self.get(i) for i in ids_ordered]
+        ents = [e for e in ents if e is not None]
+        shut = [e for e in ents if e.is_closed()]
+        if len(shut) < 2:
+            return 0, "Нужно минимум два замкнутых контура (разомкнутые — «Склеить концы»)."
+        regs = [self._region(e) for e in shut]
+        acc = regs[0]
+        for r in regs[1:]:
+            acc = combine(op, acc, r)
+            if not acc and op != "inter":
+                break
+        self.snapshot()
+        layer = shut[0].layer
+        if not keep_sources:
+            kill = {e.id for e in shut}
+            self.entities = [e for e in self.entities if e.id not in kill]
+        made = 0
+        for lp in acc:
+            ne = Entity("poly", layer, [tuple(map(float, p)) for p in lp], [0.0] * len(lp), True)
+            ne.id = self._next
+            self._next += 1
+            self.entities.append(ne)
+            made += 1
+        if not made:
+            return 0, "Результат пуст: контуры не пересекаются." if op == "inter" else "Результат пуст."
+        return made, f"Создано контуров: {made}."
+
+    # ------------------------------------------------------------ толщина материала и «глухое/сквозное»
+    def blind_report(self, old_t: float, new_t: float) -> list[str]:
+        """Что изменится при смене толщины: сверловка/выборки, ставшие сквозными или глухими, и слои контура FK/IK/S."""
+        out = []
+        for name, n in self.used_layers().items():
+            op = parse_layer(name)
+            if op.kind in ("drill", "pocket"):
+                d = op.depth
+                was = d >= old_t - 1e-6
+                now = d >= new_t - 1e-6
+                if now and not was:
+                    out.append(f"{name} ({n} шт): была глухая, при толщине {new_t:g} станет СКВОЗНОЙ")
+                elif was and not now:
+                    out.append(f"{name} ({n} шт): была сквозная, при толщине {new_t:g} станет ГЛУХОЙ (останется {new_t - d:g} мм)")
+            elif op.kind == "panel" and abs(op.thickness - new_t) > 1e-6:
+                out.append(f"{name} ({n} шт): слой контура для толщины {op.thickness:g}, материал — {new_t:g}")
+        return out
+
+    def retarget_thickness(self, new_t: float) -> int:
+        """Переименовать слои контура FK_/IK_/S_<t> под новую толщину."""
+        import re
+        n = 0
+        self.snapshot()
+        for e in self.entities:
+            m = re.fullmatch(r"(FK|IK|S)_([0-9.,]+)", e.layer)
+            if m and abs(float(m.group(2).replace(",", ".")) - new_t) > 1e-6:
+                nm = f"{m.group(1)}_{new_t:g}"
+                self.ensure_layer(nm)
+                e.layer = nm
+                n += 1
+        if self.current_layer.startswith(("FK_", "IK_", "S_")):
+            self.current_layer = re.sub(r"_[0-9.,]+$", f"_{new_t:g}", self.current_layer)
+            self.ensure_layer(self.current_layer)
+        return n
+
     # ------------------------------------------------------------ проверки
     def problems(self) -> list[str]:
         """Что мешает превратить эскиз в деталь: разомкнутые контуры, дубли, нулевые элементы."""
@@ -393,6 +615,11 @@ class Sketch:
                     continue
             if len(segs) == 1 and isinstance(segs[0], LineSeg) and not p.closed:
                 sk.add(Entity("line", p.layer, [tuple(segs[0].p0), tuple(segs[0].p1)]), snap=False)
+                continue
+            if any(isinstance(s, CubicSeg) for s in segs):
+                ne = Entity("path", p.layer, [], [], p.closed)
+                ne.bz = bzpath.from_segments(segs, p.closed)
+                sk.add(ne, snap=False)
                 continue
             if not all(isinstance(s, (LineSeg, EllipseSeg)) for s in segs):
                 continue

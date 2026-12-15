@@ -30,6 +30,13 @@ def write_dxf(sk: Sketch, path: str):
             _w(out, 0, "ARC"); _w(out, 8, e.layer)
             _w(out, 10, f"{e.pts[0][0]:.6f}"); _w(out, 20, f"{e.pts[0][1]:.6f}"); _w(out, 30, 0); _w(out, 40, f"{e.r:.6f}")
             _w(out, 50, f"{e.a0:.6f}"); _w(out, 51, f"{e.a1:.6f}")
+        elif e.kind == "path":
+            o = e.outline(0.02)
+            if len(o) > 1 and e.closed and float(((o[0] - o[-1]) ** 2).sum()) < 1e-12:
+                o = o[:-1]
+            _w(out, 0, "LWPOLYLINE"); _w(out, 8, e.layer); _w(out, 90, len(o)); _w(out, 70, 1 if e.closed else 0)
+            for x, y in o:
+                _w(out, 10, f"{x:.6f}"); _w(out, 20, f"{y:.6f}")
         else:
             _w(out, 0, "LWPOLYLINE"); _w(out, 8, e.layer); _w(out, 90, len(e.pts)); _w(out, 70, 1 if e.closed else 0)
             bl = list(e.bulges) + [0.0] * (len(e.pts) - len(e.bulges))

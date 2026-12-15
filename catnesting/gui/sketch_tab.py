@@ -1,31 +1,39 @@
-"""Вкладка «Эскизы»: чертёжный редактор для деталей (линия, полилиния, прямоугольник, окружность, дуга, паз),
-слои-операции (контур, сверловка, паз/выборка), привязки, ввод размеров цифрами, undo/redo, DXF, «В раскладку»."""
+"""Вкладка «Эскизы»: чертёжный редактор для деталей и фурнитуры.
+
+Слева — инструменты, сверху — действия, справа — слои и дерево объектов, снизу — материал и ввод размеров.
+Как в Corel: узлы (инструмент «Узлы»), объединение/слияние/вычитание/пересечение контуров.
+Вид 2D или 3D (вращение плоскости чертежа, выдавливание контура на толщину материала)."""
 from __future__ import annotations
 
 import math
 import os
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPainterPath, QPen, QPolygonF, QShortcut, QTransform
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPainterPath, QPen, QShortcut, QTransform
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-                               QFrame, QGraphicsPathItem, QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSizePolicy, QToolButton, QVBoxLayout,
-                               QWidget)
+                               QFrame, QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene,
+                               QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QMessageBox, QPushButton, QToolButton, QTreeWidget, QTreeWidgetItem,
+                               QVBoxLayout, QWidget)
 
+from ..core.layers import parse_layer
+from .node_edit import NodeBar, NodeEditor, tool_cursor, tool_icon
 from ..sketch.dxf import write_dxf
 from ..sketch.model import (Entity, Sketch, arc_three_points, layer_color, layer_title, op_layer_name, rect_entity,
                             slot_entity)
 
 TOOLS = [("select", "Выбор", "V", "Выбор: клик по линии, рамка (слева направо — целиком внутри). Shift — добавить."),
-         ("line", "Линия", "L", "Линия: клики; цифра + Enter — длина в сторону курсора; «dx,dy» — по осям. ПКМ/Esc — конец."),
+         ("node", "Узлы", "N", "Узлы (как «Форма» в Corel): клик по объекту — видны узлы и ручки. Узел скользит по своей линии; "
+                               "Ctrl — свободно; Shift — по оси; Alt — как в Corel (тянуть кривую за тело). Двойной клик — добавить узел."),
+         ("line", "Линия", "L", "Линия: клики; цифра + Enter — длина в сторону курсора; «dx dy» — по осям. ПКМ/Esc — конец."),
          ("poly", "Полилиния", "P", "Полилиния: клики по вершинам; Enter или ПКМ — закончить; замкнуть — кликнуть в первую точку."),
-         ("rect", "Прямоугольник", "R", "Прямоугольник: два угла; после первого угла можно ввести «ширина,высота» и Enter."),
-         ("circle", "Окружность", "C", "Окружность: центр, затем радиус кликом или цифрой (радиус)."),
+         ("rect", "Прямоугольник", "R", "Прямоугольник: два угла; после первого можно ввести «ширина высота» и Enter."),
+         ("circle", "Окружность", "C", "Окружность: центр, затем радиус кликом или цифрой."),
          ("arc", "Дуга", "A", "Дуга по трём точкам: начало, точка на дуге, конец."),
-         ("slot", "Паз", "S", "Паз (скруглённый): два центра торцов; ширина — в поле «Ширина паза». Цифра — длина."),
-         ("move", "Сдвиг", "M", "Сдвиг выбранного: базовая точка → точка назначения; цифры «dx,dy»."),
-         ("copy", "Копия", "K", "Копия выбранного: базовая точка → точка назначения; цифры «dx,dy».")]
+         ("slot", "Паз", "S", "Паз (скруглённый): центры торцов; ширина — в поле «Ширина паза». Цифра — длина."),
+         ("move", "Сдвиг", "M", "Сдвиг выбранного: базовая точка → точка назначения; цифры «dx dy»."),
+         ("copy", "Копия", "K", "Копия выбранного: базовая точка → точка назначения; цифры «dx dy».")]
 OPS = [("panel", "Контур детали (FK)"), ("drill", "Сверловка Ø/глубина (Z)"), ("pocket", "Паз / выборка (NZ)"),
        ("cut_inner", "Внутренний рез"), ("engrave", "Гравировка")]
 
@@ -63,32 +71,71 @@ class SketchView(QGraphicsView):
         self.tool = "select"
         self.pts: list = []            # опорные точки текущей команды
         self.sel: set = set()
-        self.grid = 1.0
+        self.order: list = []          # порядок выбора (для вычитания)
+        self.ne = NodeEditor(self)     # редактор узлов (gui/node_edit.py)
+        self.grid = 1.0                # шаг привязки/сетки, мм
+        self.gw, self.gh = 3000.0, 2000.0      # размеры поля сетки, мм (центр — начало координат)
+        self.axis_len = 100.0
+        self.thickness = 16.0
         self.slot_w = 8.0
         self.cursor = (0.0, 0.0)
+        self.yaw, self.pitch, self.mode3d = 0.0, 90.0, False
         self._snaps: list = []
         self._pan = None
+        self._rot = None
         self._box = None
+        self._drag = None
+        self._drag_snap = False
         self._ghost: QGraphicsPathItem | None = None
-        self._mark: QGraphicsPathItem | None = None
-        self._scale = 1.0
-        self.setTransform(QTransform(1, 0, 0, -1, 0, 0))
-        self.scale(1.0, 1.0)
-        self._base = QTransform(1, 0, 0, -1, 0, 0)
+        self._scale = 0.5
+        self._apply_transform()
+        self.viewport().setCursor(tool_cursor("select"))
         self.rebuild()
-        self.fit()
+
+    # ------------------------------------------------------------------ вид 2D/3D
+    def _matrix(self) -> QTransform:
+        s = self._scale
+        ph, th = math.radians(self.yaw), math.radians(self.pitch)
+        st = math.sin(th)
+        return QTransform(s * math.cos(ph), -s * math.sin(ph) * st, -s * math.sin(ph), -s * math.cos(ph) * st, 0, 0)
+
+    def _apply_transform(self, center: QPointF | None = None):
+        self.setTransform(self._matrix())
+        if center is not None:
+            self.centerOn(center)
+        self.viewport().update()
+
+    def set_mode3d(self, on: bool):
+        c = self.mapToScene(self.viewport().rect().center())
+        self.mode3d = bool(on)
+        if on:
+            self.yaw, self.pitch = -35.0, 38.0
+        else:
+            self.yaw, self.pitch = 0.0, 90.0
+        self._apply_transform(c)
+        self.rebuild()
+
+    def _off_for_screen(self, dy_px: float) -> QPointF:
+        """Сдвиг в координатах сцены, дающий смещение по экрану на dy_px пикселей вниз."""
+        inv, ok = self.transform().inverted()
+        if not ok:
+            return QPointF(0, 0)
+        a, b = inv.map(QPointF(0, 0)), inv.map(QPointF(0, dy_px))
+        return QPointF(b.x() - a.x(), b.y() - a.y())
 
     # ------------------------------------------------------------------ отрисовка
     def rebuild(self):
         self.sc.clear()
         self._ghost = None
-        self._mark = None
         self._snaps = []
+        s = max(self._scale, 1e-6)
+        depth_px = self.thickness * s * math.cos(math.radians(self.pitch)) if self.mode3d else 0.0
+        off = self._off_for_screen(depth_px) if depth_px > 0.5 else None
         for e in self.sk.entities:
             lay = self.sk.layers.get(e.layer)
             if lay is not None and not lay.visible:
                 continue
-            o = e.outline(max(0.02, 0.6 / max(self._scale, 1e-6)))
+            o = e.outline(max(0.02, 0.6 / s))
             if len(o) < 2:
                 continue
             path = QPainterPath(QPointF(float(o[0][0]), float(o[0][1])))
@@ -96,65 +143,115 @@ class SketchView(QGraphicsView):
                 path.lineTo(float(x), float(y))
             if e.is_closed():
                 path.closeSubpath()
+            selected = e.id in self.sel
+            col = QColor(255, 140, 0) if selected else QColor(layer_color(e.layer))
+            kind = parse_layer(e.layer).kind
+            if off is not None and e.is_closed() and kind == "panel":
+                dim = QColor(col.red() // 2, col.green() // 2, col.blue() // 2)
+                bottom = QGraphicsPathItem(path)
+                bottom.setPos(off)
+                pb = QPen(dim, 0)
+                pb.setCosmetic(True)
+                bottom.setPen(pb)
+                bottom.setZValue(0.5)
+                self.sc.addItem(bottom)
+                step = max(1, len(o) // 48)
+                for k in range(0, len(o), step):
+                    ln = self.sc.addLine(float(o[k][0]), float(o[k][1]), float(o[k][0]) + off.x(), float(o[k][1]) + off.y(), pb)
+                    ln.setZValue(0.6)
             it = QGraphicsPathItem(path)
-            col = QColor(layer_color(e.layer))
-            pen = QPen(QColor(255, 140, 0) if e.id in self.sel else col, 0)
+            pen = QPen(col, 0)
             pen.setCosmetic(True)
-            pen.setWidthF(2.6 if e.id in self.sel else 1.4)
+            pen.setWidthF(2.6 if selected else 1.4)
             it.setPen(pen)
-            it.setZValue(5 if e.id in self.sel else 1)
+            if self.mode3d and e.is_closed() and kind == "panel":
+                it.setBrush(QBrush(QColor(col.red(), col.green(), col.blue(), 45)))
+            it.setZValue(5 if selected else 1)
             self.sc.addItem(it)
             if lay is None or not lay.locked:
                 self._snaps += e.snap_points()
         self._draw_axes()
-        self.sc.setSceneRect(self.sc.itemsBoundingRect().adjusted(-5000, -5000, 5000, 5000))
+        if self.tool == "node":
+            self.ne.draw()
+        self.sc.setSceneRect(QRectF(-self.gw, -self.gh, 2 * self.gw, 2 * self.gh))
         self.changed.emit()
 
     def _draw_axes(self):
-        for (x0, y0, x1, y1), col in (((0, 0, 60, 0), QColor(235, 90, 80)), ((0, 0, 0, 60), QColor(90, 210, 110))):
-            ln = self.sc.addLine(x0, y0, x1, y1, QPen(col, 0))
-            pen = ln.pen()
+        L = self.axis_len
+        defs = [((0, 0, L, 0), QColor(235, 90, 80), "X"), ((0, 0, 0, L), QColor(90, 210, 110), "Y")]
+        for (x0, y0, x1, y1), col, name in defs:
+            pen = QPen(col, 0)
             pen.setCosmetic(True)
             pen.setWidthF(2)
-            ln.setPen(pen)
-            ln.setZValue(0)
+            ln = self.sc.addLine(x0, y0, x1, y1, pen)
+            ln.setZValue(0.2)
+            t = QGraphicsSimpleTextItem(name)
+            t.setBrush(QBrush(col))
+            t.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+            t.setPos(x1, y1)
+            t.setZValue(0.2)
+            self.sc.addItem(t)
+        # ось Z: вверх от начала координат (в виде сверху — точка)
+        col = QColor(90, 150, 255)
+        pen = QPen(col, 0)
+        pen.setCosmetic(True)
+        pen.setWidthF(2)
+        zpx = L * self._scale * math.cos(math.radians(self.pitch))
+        o = self._off_for_screen(-zpx) if zpx > 1 else QPointF(0, 0)
+        if zpx > 1:
+            ln = self.sc.addLine(0, 0, o.x(), o.y(), pen)
+            ln.setZValue(0.2)
+        t = QGraphicsSimpleTextItem("Z")
+        t.setBrush(QBrush(col))
+        t.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        t.setPos(o.x(), o.y())
+        t.setZValue(0.2)
+        self.sc.addItem(t)
+        if zpx <= 1:
+            d = self.sc.addEllipse(-3, -3, 6, 6, pen)
+            d.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
 
     def drawBackground(self, p, rect):
         super().drawBackground(p, rect)
+        W, H = self.gw / 2.0, self.gh / 2.0
+        border = QPen(QColor(90, 96, 110), 0)
+        border.setCosmetic(True)
+        p.setPen(border)
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(QRectF(-W, -H, self.gw, self.gh))
         if self.grid <= 0:
             return
         step = self.grid
         while step * self._scale < 8:          # слишком мелкая сетка не рисуется
             step *= 5
-        x0, x1 = math.floor(rect.left() / step) * step, rect.right()
-        y0, y1 = math.floor(rect.top() / step) * step, rect.bottom()
-        if (x1 - x0) / step > 400 or (y1 - y0) / step > 400:
-            return
-        pen = QPen(QColor(52, 56, 66), 0)
+        pen = QPen(QColor(46, 50, 60), 0)
         pen.setCosmetic(True)
         p.setPen(pen)
-        x = x0
-        while x <= x1:
-            p.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
-            x += step
-        y = y0
-        while y <= y1:
-            p.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
-            y += step
+        n = int(W // step)
+        if n > 600 or int(H // step) > 600:
+            return
+        for i in range(-n, n + 1):
+            x = i * step
+            p.drawLine(QPointF(x, -H), QPointF(x, H))
+        m = int(H // step)
+        for j in range(-m, m + 1):
+            y = j * step
+            p.drawLine(QPointF(-W, y), QPointF(W, y))
+        axis = QPen(QColor(70, 76, 90), 0)
+        axis.setCosmetic(True)
+        p.setPen(axis)
 
     def fit(self):
         b = self.sk.bounds()
         if b is None:
-            r = QRectF(-50, -50, 900, 600)
+            r = QRectF(-300, -200, 600, 400)
         else:
             w, h = max(b[2] - b[0], 20), max(b[3] - b[1], 20)
-            r = QRectF(b[0] - w * 0.1, b[1] - h * 0.1, w * 1.2, h * 1.2)
+            r = QRectF(b[0] - w * 0.15, b[1] - h * 0.15, w * 1.3, h * 1.3)
         vw, vh = max(1, self.viewport().width()), max(1, self.viewport().height())
-        f = min(vw / r.width(), vh / r.height())
-        self.setTransform(QTransform(f, 0, 0, -f, 0, 0))
-        self._scale = f
-        self.centerOn(r.center())
-        self.viewport().update()
+        self._scale = min(vw / r.width(), vh / r.height())
+        self._apply_transform(r.center())
+        self.rebuild()
 
     def wheelEvent(self, ev):
         k = 1.25 if ev.angleDelta().y() > 0 else 0.8
@@ -164,6 +261,7 @@ class SketchView(QGraphicsView):
         after = self.mapToScene(ev.position().toPoint())
         d = after - pos
         self.translate(d.x(), d.y())
+        self.viewport().update()
 
     # ------------------------------------------------------------------ точки и привязки
     def _snap(self, sp: QPointF, ortho: bool = False):
@@ -194,14 +292,34 @@ class SketchView(QGraphicsView):
                 best, bd = e, d
         return best
 
+    # ------------------------------------------------------------------ выбор
+    def set_sel(self, ids, add: bool = False):
+        ids = self.sk.group_ids(ids) if ids else set()
+        if add:
+            ids = self.sel | ids
+        self.order = [i for i in self.order if i in ids] + sorted(i for i in ids if i not in self.order)
+        self.sel = set(ids)
+        if self.tool == "node":
+            if len(self.sel) == 1:
+                self.ne.activate(self.sk.get(next(iter(self.sel))))
+            else:
+                self.ne.reset()
+        self.rebuild()
+
     # ------------------------------------------------------------------ команды
     def set_tool(self, t: str):
         self.tool = t
         self.pts = []
         self._clear_ghost()
+        self.ne.reset()
+        if t == "node" and len(self.sel) == 1:
+            self.ne.activate(self.sk.get(next(iter(self.sel))))
+        self.viewport().setCursor(tool_cursor("node") if t == "node" else (tool_cursor("select") if t == "select" else Qt.CrossCursor))
         if t in ("move", "copy") and not self.sel:
             self.status.emit("Сначала выберите объекты (инструмент «Выбор»), потом «Сдвиг/Копия».")
-        self.status.emit(dict((k, h) for k, _n, _s, h in TOOLS).get(t, ""))
+        else:
+            self.status.emit(dict((k, h) for k, _n, _s, h in TOOLS).get(t, ""))
+        self.rebuild()
 
     def cancel(self):
         self.pts = []
@@ -211,10 +329,6 @@ class SketchView(QGraphicsView):
         if self._ghost is not None:
             self.sc.removeItem(self._ghost)
             self._ghost = None
-
-    def _set_sel(self, ids):
-        self.sel = set(ids)
-        self.rebuild()
 
     def commit_point(self, pt):
         """Точка для текущего инструмента (клик или результат ввода цифрами)."""
@@ -286,13 +400,13 @@ class SketchView(QGraphicsView):
         """Ввод цифрами: зависит от инструмента и последней опорной точки."""
         nums = _parse_nums(text, comma_sep=self.tool != "circle")
         if not nums:
-            self.status.emit("Не понял число. Примеры: 200 · 200,100")
+            self.status.emit("Не понял число. Примеры: 200 · 200 100")
             return
         if not self.pts:
             if len(nums) == 2 and self.tool in ("line", "poly", "rect", "circle", "slot", "arc", "move", "copy"):
                 self.commit_point((nums[0], nums[1]))          # координаты первой точки
             else:
-                self.status.emit("Сначала поставьте первую точку (клик) или введите её координаты «x,y».")
+                self.status.emit("Сначала поставьте первую точку (клик) или введите её координаты «x y».")
             return
         ax, ay = self.pts[-1]
         t = self.tool
@@ -319,22 +433,22 @@ class SketchView(QGraphicsView):
 
     # ------------------------------------------------------------------ мышь
     def mousePressEvent(self, ev):
-        if ev.button() in (Qt.MiddleButton,) or (ev.button() == Qt.LeftButton and ev.modifiers() & Qt.AltModifier):
+        if ev.button() == Qt.MiddleButton or (ev.button() == Qt.LeftButton and ev.modifiers() & Qt.AltModifier and self.tool != "node"):
             self._pan = ev.position().toPoint()
             self.setCursor(Qt.ClosedHandCursor)
             return
         sp = self.mapToScene(ev.position().toPoint())
         if ev.button() == Qt.RightButton:
-            if self.tool == "poly" and len(self.pts) >= 2:
-                self.finish_poly(False)
-            else:
-                self.cancel()
+            self._rot = (ev.position().toPoint(), self.yaw, self.pitch, False)   # вращение в 3D / отмена команды в 2D
             return
         if ev.button() != Qt.LeftButton:
             return
         self.setFocus()
         if self.tool == "select":
             self._box = (sp, sp)
+            return
+        if self.tool == "node":
+            self.ne.press(sp, ev.modifiers())
             return
         self.commit_point(self._snap(sp, bool(ev.modifiers() & Qt.ShiftModifier)))
         self._update_ghost()
@@ -346,9 +460,33 @@ class SketchView(QGraphicsView):
             self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - d.x())
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - d.y())
             return
+        if self._rot is not None and self.mode3d:
+            p0, yaw0, pitch0, _moved = self._rot
+            d = ev.position().toPoint() - p0
+            if abs(d.x()) + abs(d.y()) > 3:
+                c = self.mapToScene(self.viewport().rect().center())
+                self.yaw = yaw0 + d.x() * 0.4
+                self.pitch = max(10.0, min(90.0, pitch0 + d.y() * 0.4))
+                self._rot = (p0, yaw0, pitch0, True)
+                self._apply_transform(c)
+                self.rebuild()
+            return
         sp = self.mapToScene(ev.position().toPoint())
         pt = self._snap(sp, bool(ev.modifiers() & Qt.ShiftModifier))
         self.cursor = pt
+        if self.tool == "node" and self.ne.move(sp, ev.modifiers()):
+            self.status.emit(f"X {pt[0]:.2f}   Y {pt[1]:.2f}")
+            return
+        if self._drag is not None:
+            eid, i = self._drag
+            e = self.sk.get(eid)
+            if e is not None:
+                if not self._drag_snap:
+                    self.sk.snapshot()
+                    self._drag_snap = True
+                e.set_node(i, pt)
+                self.rebuild()
+            return
         if self._box is not None:
             self._box = (self._box[0], sp)
             self._update_box()
@@ -361,6 +499,20 @@ class SketchView(QGraphicsView):
             self._pan = None
             self.setCursor(Qt.ArrowCursor)
             return
+        if ev.button() == Qt.RightButton and self._rot is not None:
+            moved = self._rot[3]
+            self._rot = None
+            if not moved:                       # короткий правый клик: закончить/отменить команду
+                if self.tool == "poly" and len(self.pts) >= 2:
+                    self.finish_poly(False)
+                else:
+                    self.cancel()
+            return
+        if ev.button() == Qt.LeftButton and self.tool == "node" and self.ne.release(self.mapToScene(ev.position().toPoint()), ev.modifiers()):
+            return
+        if ev.button() == Qt.LeftButton and self._drag is not None:
+            self._drag = None
+            return
         if ev.button() == Qt.LeftButton and self._box is not None:
             a, b = self._box
             self._box = None
@@ -369,8 +521,7 @@ class SketchView(QGraphicsView):
             tiny = math.hypot(a.x() - b.x(), a.y() - b.y()) * self._scale < 4
             if tiny:
                 e = self._hit(b.x(), b.y())
-                ids = {e.id} if e else set()
-                self._set_sel((self.sel | ids) if add else ids)
+                self.set_sel({e.id} if e else set(), add=add)
             else:
                 x0, x1 = sorted((a.x(), b.x()))
                 y0, y1 = sorted((a.y(), b.y()))
@@ -385,27 +536,35 @@ class SketchView(QGraphicsView):
                     touch = not (bx1 < x0 or bx0 > x1 or by1 < y0 or by0 > y1)
                     if inside or (not ltr and touch):
                         ids.add(e.id)
-                self._set_sel((self.sel | ids) if add else ids)
+                self.set_sel(ids, add=add)
 
     def mouseDoubleClickEvent(self, ev):
+        sp = self.mapToScene(ev.position().toPoint())
         if self.tool == "poly" and len(self.pts) >= 2:
             self.finish_poly(False)
+        elif self.tool == "node" and ev.button() == Qt.LeftButton:
+            self.ne.double_click(sp)
         else:
             super().mouseDoubleClickEvent(ev)
 
     def keyPressEvent(self, ev):
         k = ev.key()
+        if self.tool == "node" and self.ne.key(ev):
+            return
         if k == Qt.Key_Escape:
             self.cancel()
+            self.rebuild()
         elif k in (Qt.Key_Return, Qt.Key_Enter):
             if self.tool == "poly":
                 self.finish_poly(False)
-        elif k == Qt.Key_Delete and self.sel:
-            self.sk.delete(self.sel)
-            self.sel = set()
-            self.rebuild()
+        elif k == Qt.Key_Delete:
+            if self.sel:
+                self.sk.delete(self.sel)
+                self.sel = set()
+                self.order = []
+                self.rebuild()
         else:
-            for key, name, sc, _h in TOOLS:
+            for key, _name, sc, _h in TOOLS:
                 if ev.text().upper() == sc and not ev.modifiers():
                     self.set_tool(key)
                     self.changed.emit()
@@ -416,7 +575,7 @@ class SketchView(QGraphicsView):
     def _ghost_path(self) -> QPainterPath | None:
         t, c = self.tool, self.cursor
         P = QPainterPath()
-        if t == "select" or not self.pts:
+        if t in ("select", "node") or not self.pts:
             return None
         a = self.pts[-1]
         if t in ("line", "poly"):
@@ -475,9 +634,9 @@ class SketchView(QGraphicsView):
             self._ghost = QGraphicsPathItem()
             self._ghost.setZValue(20)
             self.sc.addItem(self._ghost)
-        left_to_right = a.x() <= b.x()
-        col = QColor(80, 160, 255) if left_to_right else QColor(90, 210, 110)
-        pen = QPen(col, 0, Qt.SolidLine if left_to_right else Qt.DashLine)
+        ltr = a.x() <= b.x()
+        col = QColor(80, 160, 255) if ltr else QColor(90, 210, 110)
+        pen = QPen(col, 0, Qt.SolidLine if ltr else Qt.DashLine)
         pen.setCosmetic(True)
         self._ghost.setPen(pen)
         self._ghost.setBrush(QBrush(QColor(col.red(), col.green(), col.blue(), 40)))
@@ -533,73 +692,149 @@ class LayerDialog(QDialog):
         self.preview.setText(f"<b>{self.name()}</b>")
 
 
+class GridDialog(QDialog):
+    """Размер поля сетки (центр — начало координат), шаг привязки, длина осей."""
+
+    def __init__(self, view: SketchView, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Сетка и оси")
+        f = QFormLayout(self)
+        self.w = LayerDialog._spin(view.gw, "мм")
+        self.h = LayerDialog._spin(view.gh, "мм")
+        self.w.setRange(100, 20000)
+        self.h.setRange(100, 20000)
+        self.step = LayerDialog._spin(view.grid, "мм")
+        self.step.setRange(0, 1000)
+        self.step.setDecimals(2)
+        self.axis = LayerDialog._spin(view.axis_len, "мм")
+        self.axis.setRange(10, 2000)
+        f.addRow("Ширина поля (X)", self.w)
+        f.addRow("Высота поля (Y)", self.h)
+        f.addRow("Шаг сетки и привязки (0 — выкл.)", self.step)
+        f.addRow("Длина осей X, Y, Z", self.axis)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        f.addRow(bb)
+
+
 class SketchTab(QWidget):
-    def __init__(self, to_layout=None, parent=None):
+    def __init__(self, to_layout=None, materials=None, parent=None):
         super().__init__(parent)
         self.to_layout = to_layout          # callable(RawDrawing, имя) -> None
+        self.materials = materials or (lambda: [])      # callable() -> [(название, толщина)]
         self.sk = Sketch()
         self.view = SketchView(self.sk)
+        self._sync = False
+        self._cur_t = 16.0
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 6, 8, 6)
-        # --- панель инструментов
-        bar = QHBoxLayout()
+        # ---------------- верхняя панель
+        top = QHBoxLayout()
+        self.btn3d = QPushButton("3D вид")
+        self.btn3d.setCheckable(True)
+        self.btn3d.setToolTip("Вращение плоскости чертежа и толщина детали. В 3D: правая кнопка мыши + движение — повернуть.")
+        self.btn3d.clicked.connect(self._mode3d)
+        for text, fn, tip in (("Отменить", self._undo, "Ctrl+Z"), ("Вернуть", self._redo, "Ctrl+Y"),
+                              ("Удалить", self._delete, "Del"),
+                              ("Склеить концы", self._join, "Склеить отрезки с совпадающими концами в замкнутый контур"),
+                              ("Проверить", self._check, "Найти разомкнутые контуры, дубли, нулевые элементы"),
+                              ("Показать всё", self._fit, ""), ("Сетка…", self._grid_dialog, "Размер поля, шаг, длина осей"),
+                              ("Открыть DXF…", self._open, ""), ("Сохранить DXF…", self._save, "")):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.clicked.connect(fn)
+            top.addWidget(b)
+            if text == "Показать всё":
+                top.addWidget(self.btn3d)
+        top.addStretch(1)
+        b_con = QPushButton("В конструктор →")
+        b_con.setToolTip("Отправить деталь в Конструктор (раздел в разработке)")
+        b_con.setFocusPolicy(Qt.NoFocus)
+        b_con.clicked.connect(self._send_constructor)
+        b_lay = QPushButton("В раскрой →")
+        b_lay.setObjectName("Primary")
+        b_lay.setToolTip("Добавить эскиз как деталь в список раскладки")
+        b_lay.setFocusPolicy(Qt.NoFocus)
+        b_lay.clicked.connect(self._send)
+        top.addWidget(b_con)
+        top.addWidget(b_lay)
+        root.addLayout(top)
+        # ---------------- центр: слева инструменты, холст, справа слои и дерево
+        mid = QHBoxLayout()
+        left = QVBoxLayout()
+        left.setSpacing(3)
         self.tool_btns: dict[str, QToolButton] = {}
+        left.addWidget(QLabel("<b>Рисование</b>"))
+        two = QHBoxLayout()                     # два «курсора»: обычный выбор и работа с узлами
+        for key, tip in (("select", "Выбор [V]: перетаскивать и выделять объекты целиком"),
+                         ("node", "Узлы [N]: точки, ручки и сегменты отдельно от объекта (как «Форма» в Corel)")):
+            b = QToolButton()
+            b.setIcon(tool_icon(key))
+            b.setIconSize(QSize(30, 30))
+            b.setCheckable(True)
+            b.setAutoExclusive(True)
+            b.setToolTip(tip)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setMinimumSize(58, 44)
+            b.clicked.connect(lambda _=False, k=key: self._tool(k))
+            two.addWidget(b)
+            self.tool_btns[key] = b
+        left.addLayout(two)
         for key, name, sc, hint in TOOLS:
+            if key in ("select", "node"):
+                continue
             b = QToolButton()
             b.setText(name)
             b.setCheckable(True)
             b.setAutoExclusive(True)
             b.setToolTip(f"{hint}  [{sc}]")
             b.setFocusPolicy(Qt.NoFocus)
+            b.setMinimumWidth(122)
             b.clicked.connect(lambda _=False, k=key: self._tool(k))
-            bar.addWidget(b)
+            left.addWidget(b)
             self.tool_btns[key] = b
         self.tool_btns["select"].setChecked(True)
-        bar.addSpacing(10)
+        left.addSpacing(6)
+        left.addWidget(QLabel("<b>Объекты</b>"))
+        for text, fn, tip in (("Объединить", self._combine, "Объединить выбранное в один объект (выбирается и двигается целиком)"),
+                              ("Разъединить", self._ungroup, "Разбить объединённый объект"),
+                              ("Слияние", lambda: self._bool("union"), "Слить пересекающиеся контуры в один (исходные заменяются)"),
+                              ("Вычитание", lambda: self._bool("diff"), "Из первого выбранного вычесть остальные (порядок выбора важен; Shift+клик)"),
+                              ("Пересечение", lambda: self._bool("inter"), "Создать контур на пересечении выбранных; исходные остаются")):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setMinimumWidth(122)
+            b.clicked.connect(fn)
+            left.addWidget(b)
+        left.addSpacing(6)
+        left.addWidget(QLabel("Ширина паза"))
         self.sp_slot = QDoubleSpinBox()
         self.sp_slot.setRange(1, 200)
         self.sp_slot.setValue(8)
         self.sp_slot.setSuffix(" мм")
         self.sp_slot.setToolTip("Ширина паза для инструмента «Паз»")
         self.sp_slot.valueChanged.connect(lambda v: setattr(self.view, "slot_w", float(v)))
-        bar.addWidget(QLabel("Ширина паза"))
-        bar.addWidget(self.sp_slot)
-        self.sp_grid = QDoubleSpinBox()
-        self.sp_grid.setRange(0, 100)
-        self.sp_grid.setValue(1)
-        self.sp_grid.setSuffix(" мм")
-        self.sp_grid.setToolTip("Шаг привязки к сетке (0 — выключено)")
-        self.sp_grid.valueChanged.connect(self._grid)
-        bar.addWidget(QLabel("Сетка"))
-        bar.addWidget(self.sp_grid)
-        bar.addStretch(1)
-        root.addLayout(bar)
-        bar2 = QHBoxLayout()
-        for text, fn, tip in (("Отменить", self._undo, "Ctrl+Z"), ("Вернуть", self._redo, "Ctrl+Y"),
-                              ("Удалить", self._delete, "Del"), ("Склеить концы", self._join, "Склеить отрезки с совпадающими концами в замкнутый контур"),
-                              ("Проверить", self._check, "Найти разомкнутые контуры, дубли, нулевые элементы"),
-                              ("Показать всё", self._fit, ""), ("Открыть DXF…", self._open, ""), ("Сохранить DXF…", self._save, ""),
-                              ("В раскладку →", self._send, "Добавить эскиз как деталь в список раскладки")):
-            b = QPushButton(text)
-            b.setToolTip(tip)
-            b.setFocusPolicy(Qt.NoFocus)
-            b.clicked.connect(fn)
-            bar2.addWidget(b)
-            if text == "В раскладку →":
-                b.setObjectName("Primary")
-        bar2.addStretch(1)
-        root.addLayout(bar2)
-        # --- холст + слои
-        mid = QHBoxLayout()
-        mid.addWidget(self.view, 1)
+        left.addWidget(self.sp_slot)
+        left.addStretch(1)
+        mid.addLayout(left)
+        centre = QVBoxLayout()
+        self.node_bar = NodeBar(self.view.ne)
+        self.node_bar.setVisible(False)
+        centre.addWidget(self.node_bar)
+        centre.addWidget(self.view, 1)
+        mid.addLayout(centre, 1)
         side = QVBoxLayout()
         side.addWidget(QLabel("<b>Слои</b> (галочка — показать; клик — рабочий слой)"))
         self.lst = QListWidget()
         self.lst.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.lst.setMinimumWidth(280)
+        self.lst.setMinimumWidth(300)
+        self.lst.setMaximumHeight(190)
         self.lst.itemChanged.connect(self._layer_vis)
         self.lst.currentRowChanged.connect(self._layer_pick)
-        side.addWidget(self.lst, 1)
+        side.addWidget(self.lst)
         row = QHBoxLayout()
         b_new = QPushButton("Новый слой…")
         b_new.clicked.connect(self._new_layer)
@@ -609,12 +844,30 @@ class SketchTab(QWidget):
         row.addWidget(b_new)
         row.addWidget(b_mv)
         side.addLayout(row)
+        side.addWidget(QLabel("<b>Объекты</b> (двойной клик или F2 — переименовать)"))
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tree.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
+        self.tree.itemSelectionChanged.connect(self._tree_select)
+        self.tree.itemChanged.connect(self._tree_rename)
+        side.addWidget(self.tree, 1)
         self.lb_info = QLabel("")
         self.lb_info.setWordWrap(True)
         side.addWidget(self.lb_info)
         mid.addLayout(side)
         root.addLayout(mid, 1)
-        # --- ввод цифрами и строка состояния
+        # ---------------- низ: материал, ввод, статус
+        mat = QHBoxLayout()
+        mat.addWidget(QLabel("Материал:"))
+        self.cb_mat = QComboBox()
+        self.cb_mat.setMinimumWidth(240)
+        self.cb_mat.setToolTip("При смене материала проверяются слои: глухие отверстия и пазы могут стать сквозными и наоборот")
+        mat.addWidget(self.cb_mat)
+        self.lb_th = QLabel("")
+        mat.addWidget(self.lb_th)
+        mat.addStretch(1)
+        root.addLayout(mat)
         low = QHBoxLayout()
         low.addWidget(QLabel("Ввод:"))
         self.ed = QLineEdit()
@@ -622,8 +875,10 @@ class SketchTab(QWidget):
         self.ed.returnPressed.connect(self._enter)
         low.addWidget(self.ed, 1)
         root.addLayout(low)
-        self.lb_status = QLabel("Пустой эскиз. Выберите инструмент и рисуйте. Колесо — масштаб, Alt+ЛКМ или СКМ — сдвиг.")
+        self.lb_status = QLabel("Пустой эскиз. Колесо — масштаб, Alt+ЛКМ или СКМ — сдвиг. Начало координат — в центре поля.")
         root.addWidget(self.lb_status)
+        self._fill_materials()
+        self.cb_mat.activated.connect(self._material_changed)
         self.view.changed.connect(self._refresh_ui)
         self.view.status.connect(self.lb_status.setText)
         for seq, fn in (("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo), ("Ctrl+Shift+Z", self._redo)):
@@ -635,16 +890,26 @@ class SketchTab(QWidget):
         if not getattr(self, "_fitted", False):
             self._fitted = True
             self.view.fit()
+        self._fill_materials(keep=True)
 
-    # ------------------------------------------------------------------ действия
+    # ------------------------------------------------------------------ инструменты и действия
     def _tool(self, k: str):
         self.view.set_tool(k)
         self.tool_btns[k].setChecked(True)
         self.view.setFocus()
 
-    def _grid(self, v):
-        self.view.grid = float(v)
-        self.view.viewport().update()
+    def _mode3d(self):
+        self.view.set_mode3d(self.btn3d.isChecked())
+        self.lb_status.setText("3D: правая кнопка мыши + движение — вращение, колесо — масштаб." if self.btn3d.isChecked()
+                               else "Вид сверху (2D).")
+
+    def _grid_dialog(self):
+        d = GridDialog(self.view, self)
+        if d.exec() == QDialog.Accepted:
+            v = self.view
+            v.gw, v.gh, v.grid, v.axis_len = d.w.value(), d.h.value(), d.step.value(), d.axis.value()
+            v.rebuild()
+            v.viewport().update()
 
     def _enter(self):
         t = self.ed.text().strip()
@@ -658,19 +923,21 @@ class SketchTab(QWidget):
 
     def _undo(self):
         if self.sk.undo():
-            self.view.sel = set()
+            self.view.sel, self.view.order = set(), []
+            self.view.ne.reset()
             self.view.cancel()
             self.view.rebuild()
 
     def _redo(self):
         if self.sk.redo():
-            self.view.sel = set()
+            self.view.sel, self.view.order = set(), []
+            self.view.ne.reset()
             self.view.rebuild()
 
     def _delete(self):
         if self.view.sel:
             self.sk.delete(self.view.sel)
-            self.view.sel = set()
+            self.view.sel, self.view.order = set(), []
             self.view.rebuild()
 
     def _fit(self):
@@ -683,10 +950,28 @@ class SketchTab(QWidget):
 
     def _check(self):
         pr = self.sk.problems()
-        QMessageBox.information(self, "Проверка эскиза", "Замечаний нет — эскиз готов к раскладке." if not pr else "\n".join(pr[:25]))
+        QMessageBox.information(self, "Проверка эскиза", "Замечаний нет — эскиз готов к раскрою." if not pr else "\n".join(pr[:25]))
+
+    def _combine(self):
+        n = self.sk.combine_objects(self.view.sel)
+        self.lb_status.setText(f"Объединено объектов: {n}." if n else "Выберите два и больше объектов.")
+        self.view.set_sel(set(self.view.sel))
+
+    def _ungroup(self):
+        n = self.sk.ungroup(self.view.sel)
+        self.lb_status.setText(f"Разъединено объектов: {n}." if n else "В выбранном нет объединённых объектов.")
+        self.view.rebuild()
+
+    def _bool(self, op: str):
+        ids = [i for i in self.view.order if i in self.view.sel]
+        n, msg = self.sk.boolean(op, ids, keep_sources=(op == "inter"))
+        self.view.sel, self.view.order = set(), []
+        self.view.ne.reset()
+        self.view.rebuild()
+        self.lb_status.setText(msg)
 
     def _open(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Открыть DXF в эскиз", "", "Чертежи (*.dxf *.svg);;Все файлы (*)")
+        p, _ = QFileDialog.getOpenFileName(self, "Открыть чертёж в эскиз", "", "Чертежи (*.dxf *.svg);;Все файлы (*)")
         if not p:
             return
         try:
@@ -702,8 +987,7 @@ class SketchTab(QWidget):
         self.sk.current_layer = new.current_layer
         self.sk._next = new._next
         self.sk.name = new.name
-        self.view.sel = set()
-        self.view.rebuild()
+        self.view.sel, self.view.order = set(), []
         self.view.fit()
 
     def _save(self):
@@ -717,16 +1001,84 @@ class SketchTab(QWidget):
 
     def _send(self):
         if not self.sk.entities:
-            QMessageBox.information(self, "В раскладку", "Эскиз пуст.")
+            QMessageBox.information(self, "В раскрой", "Эскиз пуст.")
             return
         bad = [p for p in self.sk.problems() if "Разомкнутые" in p]
-        if bad and QMessageBox.question(self, "В раскладку", "\n".join(bad) + "\n\nВсё равно отправить? Разомкнутые контуры в деталь не попадут.") != QMessageBox.Yes:
+        if bad and QMessageBox.question(self, "В раскрой", "\n".join(bad) + "\n\nВсё равно отправить? Разомкнутые контуры в деталь не попадут.") != QMessageBox.Yes:
             return
         if self.to_layout:
             self.to_layout(self.sk.to_raw(self.sk.name or "Эскиз"), self.sk.name or "Эскиз")
 
-    # ------------------------------------------------------------------ слои
+    def _send_constructor(self):
+        QMessageBox.information(self, "В конструктор", "Раздел «Конструктор» ещё в разработке. План: деталь из конструктора одним нажатием "
+                                "открывается здесь, правится и возвращается обратно. Пока эскиз можно сохранить в DXF или отправить в раскрой.")
+
+    # ------------------------------------------------------------------ материал
+    def _fill_materials(self, keep: bool = False):
+        cur = self.cb_mat.currentData() if keep else None
+        items = []
+        try:
+            items = list(self.materials())
+        except Exception:  # noqa: BLE001
+            items = []
+        self.cb_mat.blockSignals(True)
+        self.cb_mat.clear()
+        self.cb_mat.addItem("Без материала (толщина по слою)", None)
+        for name, th in items:
+            self.cb_mat.addItem(f"{name} · {th:g} мм" if th else name, (name, float(th or 0)))
+        if cur is not None:
+            for i in range(self.cb_mat.count()):
+                if self.cb_mat.itemData(i) == cur:
+                    self.cb_mat.setCurrentIndex(i)
+        self.cb_mat.blockSignals(False)
+
+    def current_material(self):
+        d = self.cb_mat.currentData()
+        return d[0] if d else ""
+
+    def _material_changed(self, _i=None):
+        d = self.cb_mat.currentData()
+        new_t = float(d[1]) if d and d[1] > 0 else None
+        if new_t is None:
+            self.lb_th.setText("")
+            return
+        old_t = self._cur_t
+        if self.sk.entities and abs(new_t - old_t) > 1e-6:
+            rep = self.sk.blind_report(old_t, new_t)
+            if rep:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Warning)
+                box.setWindowTitle("Смена материала: проверьте глубины")
+                box.setText(f"Толщина изменится с {old_t:g} на {new_t:g} мм. Что поменяется:")
+                box.setInformativeText("\n".join(rep[:20]))
+                fix = box.addButton("Привести слои контура к толщине", QMessageBox.AcceptRole)
+                box.addButton("Оставить как есть", QMessageBox.RejectRole)
+                box.exec()
+                if box.clickedButton() is fix:
+                    n = self.sk.retarget_thickness(new_t)
+                    self.lb_status.setText(f"Слоёв контура переименовано: {n}. Глубины сверловки и пазов проверьте вручную.")
+        self._cur_t = new_t
+        self.view.thickness = new_t
+        self.lb_th.setText(f"Толщина {new_t:g} мм")
+        self.view.rebuild()
+
+    # ------------------------------------------------------------------ слои и дерево
     def _refresh_ui(self):
+        if self._sync:
+            return
+        self._sync = True
+        try:
+            self._fill_layers()
+            self._fill_tree()
+            self._info()
+            self.node_bar.setVisible(self.view.tool == "node")
+            b = self.tool_btns.get(self.view.tool)
+            if b is not None and not b.isChecked():
+                b.setChecked(True)
+        finally:
+            self._sync = False
+
+    def _fill_layers(self):
         cur = self.sk.current_layer
         used = self.sk.used_layers()
         self.lst.blockSignals(True)
@@ -741,6 +1093,31 @@ class SketchTab(QWidget):
             if name == cur:
                 self.lst.setCurrentItem(it)
         self.lst.blockSignals(False)
+
+    def _fill_tree(self):
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        by: dict[str, list] = {}
+        for e in self.sk.entities:
+            by.setdefault(e.layer, []).append(e)
+        for name in self.sk.layers:
+            if name not in by:
+                continue
+            top = QTreeWidgetItem([f"{name} ({len(by[name])})"])
+            top.setForeground(0, QBrush(QColor(layer_color(name))))
+            top.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            for e in by[name]:
+                ch = QTreeWidgetItem([("⛓ " if e.group else "") + e.title()])
+                ch.setData(0, Qt.UserRole, e.id)
+                ch.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsEditable)
+                top.addChild(ch)
+                if e.id in self.view.sel:
+                    ch.setSelected(True)
+            self.tree.addTopLevelItem(top)
+            top.setExpanded(True)
+        self.tree.blockSignals(False)
+
+    def _info(self):
         n = len(self.view.sel)
         if n:
             sel = [e for e in self.sk.entities if e.id in self.view.sel]
@@ -749,9 +1126,38 @@ class SketchTab(QWidget):
             h = max(b[3] for b in bs) - min(b[1] for b in bs)
             self.lb_info.setText(f"Выбрано: {n} · габарит {w:.1f} × {h:.1f} мм · слой: {', '.join(sorted({e.layer for e in sel}))}")
         else:
-            self.lb_info.setText(f"Рабочий слой: <b>{cur}</b>. Объектов: {len(self.sk.entities)}.")
+            self.lb_info.setText(f"Рабочий слой: <b>{self.sk.current_layer}</b>. Объектов: {len(self.sk.entities)}.")
+
+    def _tree_select(self):
+        if self._sync:
+            return
+        ids = set()
+        for it in self.tree.selectedItems():
+            if it.parent() is None:
+                for k in range(it.childCount()):
+                    ids.add(it.child(k).data(0, Qt.UserRole))
+            else:
+                ids.add(it.data(0, Qt.UserRole))
+        self._sync = True
+        try:
+            self.view.set_sel(ids)
+        finally:
+            self._sync = False
+        self._info()
+
+    def _tree_rename(self, item, _col=0):
+        if self._sync or item.parent() is None:
+            return
+        e = self.sk.get(item.data(0, Qt.UserRole))
+        if e is None:
+            return
+        name = item.text(0).replace("⛓", "").strip()
+        self.sk.snapshot()
+        e.name = "" if name == e.title() else name
 
     def _layer_vis(self, it):
+        if self._sync:
+            return
         name = it.data(Qt.UserRole)
         if name in self.sk.layers:
             self.sk.layers[name].visible = it.checkState() == Qt.Checked
@@ -759,12 +1165,12 @@ class SketchTab(QWidget):
 
     def _layer_pick(self, row):
         it = self.lst.item(row)
-        if it is not None:
+        if it is not None and not self._sync:
             self.sk.current_layer = it.data(Qt.UserRole)
             self.lb_info.setText(f"Рабочий слой: <b>{self.sk.current_layer}</b>")
 
     def _new_layer(self):
-        dlg = LayerDialog(self)
+        dlg = LayerDialog(self, self._cur_t)
         if dlg.exec() == QDialog.Accepted:
             name = dlg.name()
             self.sk.ensure_layer(name)
@@ -773,7 +1179,7 @@ class SketchTab(QWidget):
 
     def _to_layer(self):
         if not self.view.sel:
-            self.lb_status.setText("Сначала выберите объекты на холсте.")
+            self.lb_status.setText("Сначала выберите объекты на холсте или в дереве.")
             return
         n = self.sk.move_to_layer(self.view.sel, self.sk.current_layer)
         self.view.rebuild()
