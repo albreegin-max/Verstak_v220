@@ -471,7 +471,7 @@ class MainWindow(QMainWindow):
         m.tool_diameter = self.sp_tool.value()
         m.thickness = self.sp_thick.value()
         m.texture_vertical = self.cb_tex.currentIndex() == 1
-        m.origin = self.cb_origin.currentData() or "bl"
+        m.origin = self.cb_origin.currentData() or "tl"
         self._save_library()
 
     def _on_curmat(self, _i=0):
@@ -2916,7 +2916,7 @@ class MainWindow(QMainWindow):
             margin=self.sp_margin.value(), gap=self.sp_gap.value(), tool_diameter=self.sp_tool.value(),
             keep_texture=self.chk_texture.isChecked(), free_rotation=self.chk_free.isChecked(), resolution=ACCURACY[self.cb_acc.currentIndex()][1],
             variants=self.sp_var.value(), workers=self.sp_workers.value(),
-            texture_vertical=self.cb_tex.currentIndex() == 1, origin=self.cb_origin.currentData() or "bl", kit_mode=False, kits=0,
+            texture_vertical=self.cb_tex.currentIndex() == 1, origin=self.cb_origin.currentData() or "tl", kit_mode=False, kits=0,
             cut_mode=self.project.cut_mode, saw_kerf=self.sp_kerf.value(),
             saw_depth=int(self.cb_depth.currentData() or 3), bbox_check=self.chk_bbox.isChecked())
 

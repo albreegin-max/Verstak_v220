@@ -254,6 +254,8 @@ def build_parts(raw: RawDrawing, opts: ImportOptions | None = None) -> ImportRes
         for bp in blind_paths:
             pts = np.vstack([s.flatten(opts.flatten_tol) for s in bp.segments])
             sample = pts[np.linspace(0, len(pts) - 1, min(5, len(pts))).astype(int)]
+            mids = (pts + np.roll(pts, -1, axis=0)) / 2.0          # середины рёбер и центр: паз вдоль кромки
+            sample = np.vstack([sample, mids[:: max(1, len(mids) // 12)], pts.mean(axis=0, keepdims=True)])
             owner = None
             for part in parts:                         # паз может заходить за кромку детали — достаточно одной точки внутри
                 if any(point_in_poly(q, part.outer.polygon) for q in sample):

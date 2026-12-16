@@ -374,11 +374,19 @@ class CamPath:
         res = []
         tf_start = None
         sp = np.asarray(self.start_xy, float) if self.start_xy is not None else pts[self.start % len(pts)]
+        auto_mid = False
+        if self.start_xy is None and self.op == "cut" and self.start == 0 and len(pts) >= 3:
+            e = np.roll(pts, -1, axis=0) - pts                 # точка врезания не задана — ставим в середину самой длинной стороны
+            ln = np.hypot(e[:, 0], e[:, 1])
+            if ln.max() > 2.0 * float(np.median(ln)):
+                k = int(ln.argmax())
+                sp = pts[k] + e[k] / 2.0
+                auto_mid = True
         sp_t = np.array(transform(float(sp[0]), float(sp[1])), float) if transform is not None else sp
         ref = sp_t
         for i, q in enumerate(outs):
             q = self._orient(q, transform, ref)
-            if i == 0 and self.start_xy is not None:
+            if i == 0 and (self.start_xy is not None or auto_mid):
                 q = _insert_start(q, sp_t)
             else:
                 q = _closest_rotate(q, ref)
@@ -593,5 +601,8 @@ def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, s
     if machine is not None and getattr(machine, "park", False) and groups:
         px, py = float(machine.park_x), float(machine.park_y)
         groups[-1][1].extend([Move("rapid", z=home_z), Move("rapid", x=px, y=py)])
+        pz = float(getattr(machine, "park_z", home_z))
+        if abs(pz - home_z) > 1e-6:
+            groups[-1][1].append(Move("rapid", z=pz))
     th = max((p.thickness for p in paths if p.enabled), default=16.0)
     return post.generate(groups, name, (sheet_w, sheet_h, th)), warns

@@ -87,17 +87,22 @@ class Library:
                 self.add(dataclasses.replace(m))
 
     def to_json(self) -> str:
-        return json.dumps({"groups": {g: [dataclasses.asdict(m) for m in ms] for g, ms in self.groups.items()}},
+        return json.dumps({"v": 2, "groups": {g: [dataclasses.asdict(m) for m in ms] for g, ms in self.groups.items()}},
                           ensure_ascii=False)
 
     @staticmethod
     def from_json(text: str) -> "Library":
         lib = Library()
         names = {f.name for f in dataclasses.fields(Material)}
-        for g, ms in json.loads(text).get("groups", {}).items():
+        data = json.loads(text)
+        old = int(data.get("v", 1)) < 2          # старые библиотеки хранили угол «bl» по умолчанию: раскладка всегда от левого верхнего
+        for g, ms in data.get("groups", {}).items():
             lib.groups[g] = []
             for d in ms:
-                lib.groups[g].append(Material(**{k: v for k, v in d.items() if k in names}))
+                m = Material(**{k: v for k, v in d.items() if k in names})
+                if old:
+                    m.origin = "tl"
+                lib.groups[g].append(m)
         return lib
 
 

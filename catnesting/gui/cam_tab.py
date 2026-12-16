@@ -271,7 +271,8 @@ class PathDialog(QDialog):
             self.op.addItem(v, k)
         self.op.setCurrentIndex(max(0, self.op.findData(path.op)))
         self.depth = _d(0, 200, path.depth_value, 2, " мм", 0.5)
-        self.depth.setToolTip("0 — насквозь (толщина + доп. глубина)")
+        self.depth.setToolTip("«как в слое» — глубина из слоя (Z_…, NZ_…, VO_…), а если её там нет — насквозь")
+        self.depth.setSpecialValueText("как в слое")
         self.allow = _d(-10, 10, getattr(path, "allowance", 0.0), 2, " мм", 0.01)
         self.allow.setToolTip("Припуск: + оставляет материал, − снимает с запасом. Для реза «вдоль вектора» не действует.")
         self.side = QComboBox()
@@ -293,7 +294,7 @@ class PathDialog(QDialog):
         f.addRow("Название", self.name)
         f.addRow("Фреза", self.tool)
         f.addRow("Тип обработки", self.op)
-        f.addRow("Глубина (0 — насквозь)", self.depth)
+        f.addRow("Глубина", self.depth)
         f.addRow("Сторона фрезы", self.side)
         f.addRow("Припуск ±", self.allow)
         f.addRow("Фрезерование", self.climb)
@@ -450,7 +451,8 @@ class MakeDialog(QDialog):
         self.side.currentIndexChanged.connect(lambda *_: self._op_changed())
         self.side.installEventFilter(self)
         self.depth = _d(0, 200, last.get("depth", 0.0), 2, " мм", 0.5)
-        self.depth.setToolTip("0 — глубина берётся из слоя (Z_…, NZ_…, VO_…), а если в слое её нет — насквозь")
+        self.depth.setToolTip("«как в слое» — глубина из слоя (Z_…, NZ_…, VO_…), а если её там нет — насквозь")
+        self.depth.setSpecialValueText("как в слое")
         self.allow = _d(-10, 10, last.get("allowance", 0.0), 2, " мм", 0.01)
         self.allow.setToolTip("Припуск: + оставляет материал на стенке (фреза дальше от готового контура), − снимает с запасом.\n"
                               "Для реза «вдоль вектора» не действует.")
@@ -459,7 +461,7 @@ class MakeDialog(QDialog):
             self.climb.addItem(v, k)
         self.climb.setCurrentIndex(max(0, self.climb.findData(last.get("climb", "tool"))))
         f.addRow("Сторона фрезы", self.side)
-        f.addRow("Глубина (0 — по слою)", self.depth)
+        f.addRow("Глубина", self.depth)
         f.addRow("Припуск ±", self.allow)
         f.addRow("Направление", self.climb)
         self.order = QComboBox()
@@ -635,6 +637,14 @@ class MachinePage(QWidget):
         b_apart.setToolTip("Выделите деталь на листе: появится отдельный лист этого станка с одной деталью у нуля стола и её траекториями.")
         b_apart.clicked.connect(self._cut_apart)
         right.addWidget(b_apart)
+        b_move = QPushButton("↔  Сдвинуть деталь…")
+        b_move.setToolTip("Выделите деталь (или её контур) и задайте сдвиг по осям станка X и Y, мм. Траектории и точки врезания переедут вместе с ней.\nВ раскладке деталь не меняется — только в программе станка.")
+        b_move.clicked.connect(self._move_part)
+        right.addWidget(b_move)
+        b_map = QPushButton("📂  Загрузить DXF-карту раскроя…")
+        b_map.setToolTip("Готовый DXF (сохранённый «Верстаком»: слои SHEET, CUT_OUTER, CUT_INNER…) сразу попадает на вкладку ЧПУ отдельным листом — без раскладки.\nРазмер листа берётся из рамки SHEET.")
+        b_map.clicked.connect(self._load_cut_map)
+        right.addWidget(b_map)
         self.btn_unextra = QPushButton("Убрать отдельный лист")
         self.btn_unextra.setEnabled(False)
         self.btn_unextra.clicked.connect(self._remove_extra)
@@ -993,6 +1003,71 @@ class MachinePage(QWidget):
         self._sheet_changed()
         self.lb_sel.setText(f"Создан отдельный лист: деталей {len(parts)}, траекторий перенесено {moved}. " +
                             ("Нажмите «Сохранить G-код…»." if moved else "У детали не было траекторий — создайте их на этом листе."))
+
+    def _move_part(self):
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout
+        i = self._cur_sheet()
+        loops = self.sheet_loops.get(i, [])
+        by_id = {l.id: l for l in loops}
+        ids = self.view.selected_ids()
+        parts = {by_id[k].part for k in ids if k in by_id and by_id[k].part >= 0}
+        if not parts:
+            QMessageBox.information(self, "Сдвинуть деталь", "Выделите деталь на листе (клик по контуру; удобно режим «Выбор: вся деталь»).")
+            return
+        m = self._cur_machine()
+        W, H = self._dims(i)
+        ex, ey = ((1.0, 0.0), (0.0, 1.0))
+        if m is not None:
+            _, _, (ex, ey) = m.table_geometry(W, H)
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Сдвинуть деталей: {len(parts)}")
+        f = QFormLayout(dlg)
+        sx, sy = QDoubleSpinBox(), QDoubleSpinBox()
+        for w_ in (sx, sy):
+            w_.setRange(-5000, 5000)
+            w_.setDecimals(2)
+            w_.setSuffix(" мм")
+        f.addRow("По X станка", sx)
+        f.addRow("По Y станка", sy)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        f.addRow(bb)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        dx = sx.value() * ex[0] + sy.value() * ey[0]
+        dy = sx.value() * ex[1] + sy.value() * ey[1]
+        moved = {l.id for l in loops if l.part in parts}
+        for l in loops:
+            if l.id in moved:
+                l.pts = l.pts + np.array([dx, dy])
+        for p_ in self.sheet_paths.get(i, []):
+            if p_.loop.id in moved and p_.start_xy is not None:
+                p_.start_xy = (p_.start_xy[0] + dx, p_.start_xy[1] + dy)
+        self._sheet_changed()
+        self.lb_sel.setText(f"Деталей сдвинуто: {len(parts)} (X {sx.value():g}, Y {sy.value():g} мм).")
+
+    def _load_cut_map(self):
+        from PySide6.QtWidgets import QFileDialog
+        from ..cam.dxf_map import load_cut_map
+        fn, _ = QFileDialog.getOpenFileName(self, "DXF-карта раскроя", "", "DXF (*.dxf *.DXF)")
+        if not fn:
+            return
+        try:
+            w, h, loops, nm = load_cut_map(fn)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "DXF-карта", f"Не удалось прочитать файл: {e}")
+            return
+        key = 1000 + self._extra_n
+        self._extra_n += 1
+        for l in loops:
+            l.sheet = key
+        self.extra[key] = {"name": f"Карта: {nm} ({self._extra_n})", "w": w, "h": h}
+        self.sheet_loops[key] = loops
+        self.sheet_paths[key] = []
+        self._rebuild_sheet_combo(select=key)
+        self._sheet_changed()
+        self.lb_sel.setText(f"Загружена карта «{nm}»: лист {w:g}×{h:g} мм, контуров {len(loops)}. Выберите фрезу и создайте траектории.")
 
     def _remove_extra(self):
         i = self._cur_sheet()

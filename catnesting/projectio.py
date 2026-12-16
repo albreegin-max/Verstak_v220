@@ -57,12 +57,12 @@ def _layout_of(results, index_of) -> list:
                 "placed": [{"e": index_of[id(p.group)], "a": p.angle,
                             "m": [float(x) for x in p.matrix[:2].ravel()],
                             "f": int(p.flip), "z": int(p.frozen), "l": int(p.lock_rot), "g": int(p.gid)}
-                           for p in sh.placed],
+                           for p in sh.placed if id(p.group) in index_of],
             })
         layout.append({
             "strategy": r.strategy, "requested": r.requested,
             "settings": dataclasses.asdict(r.settings), "sheets": sheets,
-            "unplaced": [[index_of[id(g)], n, why] for g, n, why in r.unplaced],
+            "unplaced": [[index_of[id(g)], n, why] for g, n, why in r.unplaced if id(g) in index_of],
             "manual_note": r.manual_note,
         })
     return layout

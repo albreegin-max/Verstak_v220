@@ -15,7 +15,8 @@ def project(x: float, y: float, z: float, az_deg: float, el_deg: float) -> tuple
 def flips(machine) -> tuple[int, int]:
     """Знаки осей сцены: если ноль станка справа/сверху — ось X/Y станка направлена влево/назад (физически, как у оператора)."""
     o = machine.origin
-    return (-1 if o in ("br", "tr") else 1), (-1 if o in ("tl", "tr") else 1)
+    inv = bool(getattr(machine, "invert_y", False))     # Y уже отрицательный — лист и так уходит от нуля в минус
+    return (-1 if o in ("br", "tr") else 1), (-1 if (o in ("tl", "tr") and not inv) else 1)
 
 
 def table_rect(machine) -> tuple[float, float, float, float]:
@@ -25,7 +26,7 @@ def table_rect(machine) -> tuple[float, float, float, float]:
     if machine.origin == "c":
         return -TX / 2, -TY / 2, TX / 2, TY / 2
     xs = sorted((0.0, fx * TX))
-    ys = sorted((0.0, fy * TY))
+    ys = sorted((0.0, -TY if getattr(machine, "invert_y", False) else fy * TY))
     return xs[0], ys[0], xs[1], ys[1]
 
 

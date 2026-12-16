@@ -28,6 +28,7 @@ class Machine:
     park: bool = False            # после программы ехать в заданную позицию (иначе стоит там, где закончил)
     park_x: float = 0.0           # координаты этой позиции в системе станка, мм
     park_y: float = 0.0
+    park_z: float = 50.0          # высота шпинделя в этой позиции (ось Z), мм
 
     def to_dict(self) -> dict:
         return asdict(self)

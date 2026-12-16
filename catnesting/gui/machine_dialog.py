@@ -67,9 +67,11 @@ class MachineDialog(QDialog):
         self.park.setToolTip("В конце программы шпиндель поднимется на безопасную высоту и уедет в точку ниже (координаты станка).")
         self.px = _d(-20000, 20000, 0)
         self.py = _d(-20000, 20000, 0)
+        self.pz = _d(-1000, 1000, 50)
         form.addRow("", self.park)
         form.addRow("Начальная позиция X", self.px)
         form.addRow("Начальная позиция Y", self.py)
+        form.addRow("Начальная позиция Z", self.pz)
         form.addRow("Поле по X", self.tx)
         form.addRow("Поле по Y", self.ty)
         form.addRow("Пост-процессор", self.post)
@@ -113,13 +115,14 @@ class MachineDialog(QDialog):
         self.park.setChecked(bool(m.park))
         self.px.setValue(m.park_x)
         self.py.setValue(m.park_y)
+        self.pz.setValue(getattr(m, 'park_z', 50.0))
         self.st.setValue("machine_current", m.name)
 
     def _collect(self) -> Machine:
         return Machine(self.name.text().strip() or "Станок", self.orient.currentData(), self.origin.currentData(),
                        self.zref.currentData(), self.tx.value(), self.ty.value(), self.post.currentData() or "",
                        self.home.value(), self.clear.value(), self.notes.text(), invert_y=self.inv_y.isChecked(),
-                       park=self.park.isChecked(), park_x=self.px.value(), park_y=self.py.value())
+                       park=self.park.isChecked(), park_x=self.px.value(), park_y=self.py.value(), park_z=self.pz.value())
 
     def _save(self):
         old = self.cb.currentText()

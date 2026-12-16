@@ -90,6 +90,13 @@ def test_view3d_math():
         for (px, py) in ((0, 0), (2440, 0), (0, 1220), (2440, 1220)):
             X, Y = a * px + c * py + e, b * px + d * py + f
             assert x0 - 1e-6 <= X <= x1 + 1e-6 and y0 - 1e-6 <= Y <= y1 + 1e-6, (org, X, Y)
+    for org in ("tl", "tr", "bl"):          # Y отрицательный (Delta/Базис): лист остаётся в границах стола
+        mi = Machine(name="i", orientation="h", origin=org, table_x=2800, table_y=2100, invert_y=True)
+        x0, y0, x1, y1 = vm.table_rect(mi)
+        a, b, c, d, e, f = vm.sheet_affine(mi, 2440, 1220)
+        for (px, py) in ((0, 0), (2440, 0), (0, 1220), (2440, 1220)):
+            X, Y = a * px + c * py + e, b * px + d * py + f
+            assert x0 - 1e-6 <= X <= x1 + 1e-6 and y0 - 1e-6 <= Y <= y1 + 1e-6, (org, X, Y)
     mv = Machine(name="v", orientation="v", origin="bl", table_x=2100, table_y=2800)
     x0, y0, x1, y1 = vm.table_rect(mv)
     a, b, c, d, e, f = vm.sheet_affine(mv, 2440, 1220)

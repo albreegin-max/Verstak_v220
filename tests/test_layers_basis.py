@@ -54,3 +54,25 @@ def test_allowance_park_autodepth_pocket_no_retract():
     assert any("X10.000" in l and "Y-20.000" in l for l in lines[-8:])
     rapid_z = [l for l in lines if " G0 Z" in l]
     assert len(rapid_z) <= 4                                            # выборка одного уровня: без подъёма между кольцами
+
+
+def test_crossing_grooves_both_kept():
+    import glob
+    from catnesting.importer import read_drawing
+    from catnesting.core.assemble import build_parts
+    fs = glob.glob("/mnt/user-data/attachments/*/0c0b5c7e-1_1.DXF")
+    if not fs:
+        return
+    r = build_parts(read_drawing(fs[0]))
+    assert len(r.parts) == 1
+    assert sum(1 for d in r.parts[0].drills if d[2] == "NZ_4_4") == 2
+
+
+def test_cut_map_loads():
+    import glob
+    from catnesting.cam.dxf_map import load_cut_map
+    fs = glob.glob("/mnt/user-data/attachments/*/*3_1.dxf")
+    if not fs:
+        return
+    W, H, loops, _ = load_cut_map(fs[0])
+    assert abs(W - 1525) < 1 and abs(H - 1525) < 1 and any(l.kind == "outer" for l in loops)
