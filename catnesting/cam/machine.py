@@ -25,6 +25,9 @@ class Machine:
     notes: str = ""
     kind: str = "router"          # router — фрезерный станок с ЧПУ; saw_center — пильный центр
     invert_y: bool = False        # Y отрицательный от начала (Delta/Базис: начало слева-сверху, Y уходит в минус)
+    park: bool = False            # после программы ехать в заданную позицию (иначе стоит там, где закончил)
+    park_x: float = 0.0           # координаты этой позиции в системе станка, мм
+    park_y: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)

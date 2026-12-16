@@ -262,11 +262,11 @@ def build_parts(raw: RawDrawing, opts: ImportOptions | None = None) -> ImportRes
             if owner is not None:
                 owner.drills.append((bp.segments, bp.closed, bp.layer))
                 kept += 1
-        import re as _re
+        from .layers import parse_layer
         notes = []
         for ln in sorted(blind):
-            m = _re.match(r"(?i)^(?:NZ|VO)[_\-\s](\d+(?:[.,]\d+)?)$", ln)
-            if m:
+            op = parse_layer(ln)
+            if op.kind == "pocket":
                 bevel = False
                 for bp in blind_paths:
                     if bp.layer == ln:
@@ -276,12 +276,11 @@ def build_parts(raw: RawDrawing, opts: ImportOptions | None = None) -> ImportRes
                         straddle = (pts[:, 0].min() < x0 < pts[:, 0].max() or pts[:, 0].min() < x1 < pts[:, 0].max()
                                     or pts[:, 1].min() < y0 < pts[:, 1].max() or pts[:, 1].min() < y1 < pts[:, 1].max())
                         bevel = bevel or straddle
-                notes.append(f"{ln} — " + (f"спил/фаска по кромке (глубина {m.group(1)}; обычно 45° V-фрезой)" if bevel
-                                            else f"паз глубиной {m.group(1)} мм"))
-            else:
-                m = _re.match(r"(?i)^Z[_\-\s](\d+(?:[.,]\d+)?)[_\-\s](\d+(?:[.,]\d+)?)$", ln)
-                if m:
-                    notes.append(f"{ln} — сверловка Ø{m.group(1)}, глубина {m.group(2)}")
+                d = f"{op.depth:g}"
+                notes.append(f"{ln} — " + (f"спил/фаска по кромке (глубина {d}; обычно 45° V-фрезой)" if bevel
+                                            else f"паз глубиной {d} мм"))
+            elif op.kind == "drill":
+                notes.append(f"{ln} — сверловка Ø{op.diameter:g}, глубина {op.depth:g}")
         warnings.append(f"Глухое сверление/пазы сохранены на деталях: {kept} из {len(blind_paths)}; в раскладке не режутся, "
                         f"в DXF/SVG уходят на своих слоях. " + "; ".join(notes) + ".")
 

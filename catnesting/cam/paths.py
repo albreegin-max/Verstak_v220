@@ -16,7 +16,7 @@ from ..core.layers import parse_layer
 from ..export.writers import sheet_loops
 from .post import Post, ToolInfo
 from .post import Move
-from .toolpath import CamSettings, _area, _closest_rotate, contour_moves, loop_points, offset_loop, passes
+from .toolpath import CamSettings, _area, _closest_rotate, contour_moves, loop_points, offset_loop, passes, pocket_moves
 from .tools import Tool
 
 PLUNGE_SYMBOL = {"direct": "↓", "ramp": "⟋", "helix": "◎"}
@@ -289,6 +289,7 @@ class CamPath:
     depth_value: float = 0.0         # заданная глубина обработки, мм (0 — насквозь: толщина + доп. глубина)
     start_xy: tuple | None = None    # точка врезания, поставленная вручную на линии контура (координаты листа)
     enabled: bool = True             # выключенная траектория остаётся в списке, но не попадает в программу
+    allowance: float = 0.0           # припуск, мм: + оставляет материал (фреза дальше от готового контура), − снимает больше; для «вдоль вектора» не действует
 
     def __post_init__(self):
         if not self.name:
@@ -341,8 +342,8 @@ class CamPath:
     def contours(self, transform=None) -> list:
         """Список замкнутых траекторий оси фрезы. cut: одна; pocket: от края к центру; drill: кольцо или пусто (сверление по центру)."""
         pts = self.loop.pts
-        r = self.tool.diameter / 2.0
         s = self.real_side
+        r = max(0.0, self.tool.diameter / 2.0 + (self.allowance if s != "on" else 0.0))
         if self.op == "drill" and self.center_drill:
             return []
         if self.op == "pocket" or (self.op == "drill" and self.depth_value > 0):      # глухое отверстие больше фрезы — выбирается целиком, без «пробки»
@@ -406,13 +407,13 @@ class CamPath:
 
 
 def default_path(loop: Loop, tool: Tool, thickness: float, climb: bool = False, last_pass: float = 1.0,
-                 op: str | None = None, side: str = "auto", depth: float = 0.0) -> CamPath:
+                 op: str | None = None, side: str = "auto", depth: float = 0.0, allowance: float = 0.0) -> CamPath:
     """Траектория по умолчанию: сверловка → сверление, паз → выборка, остальное — рез вдоль линии. Глубина — из слоя, если она там задана."""
     if op is None:
         op = {"drill": "drill", "pocket": "pocket"}.get(loop.kind, "cut")
-    dv = depth if depth > 0 else (loop.depth if op in ("drill", "pocket") and 0 < loop.depth < thickness - 0.01 else 0.0)
+    dv = depth if depth > 0 else (loop.depth if 0 < loop.depth < thickness - 0.01 else 0.0)     # глубина берётся из слоя автоматически
     return CamPath(loop=loop, tool=tool, thickness=thickness, climb=climb, plunge=tool.plunge, last_pass=last_pass,
-                   op=op, side=side, depth_value=dv)
+                   op=op, side=side, depth_value=dv, allowance=allowance)
 
 
 def path_warnings(p: CamPath) -> list[str]:
@@ -558,8 +559,11 @@ def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, s
                 warns.append(f"«{p.name}»: пропущена — фреза не помещается в контур")
                 continue
             moves = []
-            for q in cl:
-                moves += contour_moves([(q, True)], cs)
+            if p.op == "pocket" or (p.op == "drill" and p.depth_value > 0):
+                moves = pocket_moves(cl, cs)            # кольца подряд, без подъёма фрезы между ними
+            else:
+                for q in cl:
+                    moves += contour_moves([(q, True)], cs)
         if machine is not None and getattr(machine, "z_ref", "material") == "table":
             th_p = float(p.thickness)                 # Z=0 на столе: поверхность плиты на высоте толщины
             moves = [dc_replace(mv, z=mv.z + th_p) if (mv.z is not None and abs(mv.z - home_z) > 1e-9) else mv for mv in moves]
@@ -586,5 +590,8 @@ def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, s
         if bad:
             warns.append("ВЫХОД ЗА РАБОЧЕЕ ПОЛЕ СТАНКА «" + machine.name + "»: " + "; ".join(bad)
                          + ". Станок остановится по мягкому лимиту — проверьте ориентацию и начало координат станка и лист.")
+    if machine is not None and getattr(machine, "park", False) and groups:
+        px, py = float(machine.park_x), float(machine.park_y)
+        groups[-1][1].extend([Move("rapid", z=home_z), Move("rapid", x=px, y=py)])
     th = max((p.thickness for p in paths if p.enabled), default=16.0)
     return post.generate(groups, name, (sheet_w, sheet_h, th)), warns

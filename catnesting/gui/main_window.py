@@ -456,7 +456,7 @@ class MainWindow(QMainWindow):
         self.sp_gap.setValue(m.gap)
         self.sp_tool.setValue(m.tool_diameter)
         self.cb_tex.setCurrentIndex(1 if m.texture_vertical else 0)
-        self.cb_origin.setCurrentIndex(max(0, self.cb_origin.findData(getattr(m, "origin", "bl"))))
+        self.cb_origin.setCurrentIndex(max(0, self.cb_origin.findData(getattr(m, "origin", "tl"))))
         self._loading_panel = False
 
     def _panel_changed(self, *_a):
@@ -758,6 +758,15 @@ class MainWindow(QMainWindow):
         self._fill_mat_combos()
         self._fill_table()
         self._show_tab()
+        self._cam_refresh_if_visible()
+
+    def _cam_refresh_if_visible(self):
+        """Вкладка ЧПУ открыта, а материал/вариант сменили сверху — подтянуть новые листы сразу."""
+        try:
+            if self.maintabs.currentIndex() == 4:
+                self.cam_tab.refresh()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _add_tab(self):
         if self._busy:

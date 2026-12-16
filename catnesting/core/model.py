@@ -122,16 +122,16 @@ def layer_thickness(layer: str) -> float:
 def blind_layers(layers) -> set:
     """Слои БАЗИС с глухим сверлением: Z_<диаметр>_<глубина>, где глубина меньше толщины детали (из слоёв FK_/IK_/S_<толщина>).
     Слои пазов NZ_<глубина> и выборок VO_<глубина> — всегда неполная обработка (паз). Сквозные отверстия (Z_10_16 при толщине 16) остаются: они меняют форму детали. Толщина не найдена — ничего не исключается."""
-    import re
+    from .layers import parse_layer
     names = list(layers)
-    ts = [layer_thickness(n) for n in names if re.match(r"(?i)^(FK|IK|S)[_\-\s]\d", n)]
-    t = max([x for x in ts if x > 0], default=0.0)
-    out = {n for n in names if re.match(r"(?i)^(?:NZ|VO)[_\-\s]\d+(?:[.,]\d+)?$", n)}     # пазы и выборки: NZ_/VO_<глубина>
+    ops = {n: parse_layer(n) for n in names}
+    ts = [o.thickness for o in ops.values() if o.kind == "panel" and o.thickness > 0]
+    t = max(ts, default=0.0)
+    out = {n for n, o in ops.items() if o.kind == "pocket" and o.depth > 0}     # пазы и выборки: NZ_/VO_<глубина>
     if t <= 0:
         return out
-    for n in names:
-        m = re.match(r"(?i)^Z[_\-\s](\d+(?:[.,]\d+)?)[_\-\s](\d+(?:[.,]\d+)?)$", n)
-        if m and float(m.group(2).replace(",", ".")) < t - 0.01:
+    for n, o in ops.items():
+        if o.kind == "drill" and 0 < o.depth < t - 0.01:
             out.add(n)
     return out
 

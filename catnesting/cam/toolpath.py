@@ -56,15 +56,41 @@ def loop_points(segs, tol: float) -> np.ndarray:
     return p[keep]
 
 
+def clean_polygon(p: np.ndarray, tol: float = 1e-6) -> np.ndarray:
+    """Убирает повторные вершины, «шипы» (линия туда-обратно) и вершины на одной прямой — из Базис/DXF они приходят
+    часто, а смещение контура на них ломается (деление на ноль, ложное «фреза не помещается»)."""
+    p = np.asarray(p, float)
+    for _ in range(50):
+        n = len(p)
+        if n < 4:
+            break
+        e = np.roll(p, -1, axis=0) - p
+        ln = np.hypot(e[:, 0], e[:, 1])
+        keep = ln > tol
+        if not keep.all():
+            p = p[keep]
+            continue
+        prev = np.roll(e, 1, axis=0)                       # ребро, входящее в вершину i
+        cross = prev[:, 0] * e[:, 1] - prev[:, 1] * e[:, 0]
+        dot = (prev * e).sum(1)
+        scale = np.roll(ln, 1) * ln
+        drop = (np.abs(cross) <= 1e-9 * scale) & (dot < 0) | ((np.abs(cross) <= 1e-9 * scale) & (dot >= 0))   # шип или прямой
+        if not drop.any():
+            break
+        i = int(np.argmax(drop))
+        p = np.delete(p, i, axis=0)
+    return p
+
+
 def offset_loop(pts: np.ndarray, d: float):
     """Смещение замкнутого контура на d (d>0 — наружу, d<0 — внутрь). Скругление на выпуклых углах.
     Возвращает None, если контур схлопнулся (отверстие меньше фрезы)."""
     p = np.asarray(pts, float)
     if _area(p) < 0:
         p = p[::-1]
-    ok = np.hypot(*(np.roll(p, -1, axis=0) - p).T) > 1e-9      # повторные вершины (DXF из Базис) дают деление на ноль
-    if not ok.all():
-        p = p[ok]
+    p = clean_polygon(p)
+    if len(p) < 3:
+        return None
     n = len(p)
     e = np.roll(p, -1, axis=0) - p
     ln = np.hypot(e[:, 0], e[:, 1])
@@ -243,6 +269,59 @@ def contour_moves(loops, cs: CamSettings) -> list[Move]:
             mv += _cut_loop(loop, cs, z)
             z_prev = z
         mv.append(Move("rapid", z=cs.home_z))
+    return mv
+
+
+def pocket_moves(rings: list, cs: CamSettings) -> list[Move]:
+    """Выборка: кольца от края к центру на каждой глубине без подъёма фрезы между кольцами (переход — подачей на глубине).
+    Между уровнями по Z фреза лишь чуть поднимается и возвращается к началу первого кольца (уже очищенная зона)."""
+    mv: list[Move] = []
+    rings = [np.asarray(q, float) for q in rings if q is not None and len(q) >= 3]
+    if not rings:
+        return mv
+    zs = passes(cs.thickness + cs.overcut, cs.max_step, 0.0)
+    tan = math.tan(math.radians(max(1.0, min(cs.ramp_angle, 89.0))))
+    q0 = rings[0]
+    use_ramp = cs.ramp and len(q0) > 4
+    k = _ramp_index(q0, cs.ramp_len) if use_ramp else 0
+    rlen = float(np.sum(np.hypot(*(q0[1:k + 1] - q0[:k]).T))) if use_ramp else 0.0
+    mv.append(Move("rapid", z=cs.home_z))
+    mv.append(Move("rapid", x=float(q0[0][0]), y=float(q0[0][1])))
+    z_prev = cs.ramp_start if use_ramp else 0.0
+    mv.append(Move("rapid", z=cs.ramp_start if use_ramp else cs.clearance))
+    for li, z in enumerate(zs):
+        if li > 0:                                          # к началу первого кольца по уже очищенному
+            mv.append(Move("rapid", z=min(cs.clearance, z_prev + 1.0)))
+            mv.append(Move("rapid", x=float(q0[0][0]), y=float(q0[0][1])))
+            mv.append(Move("rapid", z=z_prev + 0.5))
+            if use_ramp:
+                z_prev_r = z_prev + 0.5
+            else:
+                z_prev_r = z_prev
+        else:
+            z_prev_r = z_prev
+        if use_ramp:
+            dz = z_prev_r - z
+            legs = max(1, math.ceil(dz / max(rlen * tan, 1e-6) - 1e-9))
+            at = 0
+            for n in range(1, legs + 1):
+                za = z_prev_r - dz * (n - 1) / legs
+                zb = z_prev_r - dz * n / legs
+                idx = range(1, k + 1) if at == 0 else range(k - 1, -1, -1)
+                pts = [q0[i] for i in idx]
+                for m, pt in enumerate(pts):
+                    t = (m + 1) / len(pts)
+                    mv.append(Move("feed", x=float(pt[0]), y=float(pt[1]), z=float(za + (zb - za) * t), f=cs.plunge_feed))
+                at = k if at == 0 else 0
+            mv += _cut_loop(np.roll(q0, -at, axis=0), cs, z)
+        else:
+            mv.append(Move("feed", z=z, f=cs.plunge_feed))
+            mv += _cut_loop(q0, cs, z)
+        for q in rings[1:]:
+            mv.append(Move("feed", x=float(q[0][0]), y=float(q[0][1]), f=cs.feed))
+            mv += _cut_loop(q, cs, z)
+        z_prev = z
+    mv.append(Move("rapid", z=cs.home_z))
     return mv
 
 

@@ -63,6 +63,13 @@ class MachineDialog(QDialog):
         form.addRow("Начало координат", self.origin)
         form.addRow("Привязка по Z", self.zref)
         form.addRow("", self.inv_y)
+        self.park = QCheckBox("После программы ехать в начальную позицию")
+        self.park.setToolTip("В конце программы шпиндель поднимется на безопасную высоту и уедет в точку ниже (координаты станка).")
+        self.px = _d(-20000, 20000, 0)
+        self.py = _d(-20000, 20000, 0)
+        form.addRow("", self.park)
+        form.addRow("Начальная позиция X", self.px)
+        form.addRow("Начальная позиция Y", self.py)
         form.addRow("Поле по X", self.tx)
         form.addRow("Поле по Y", self.ty)
         form.addRow("Пост-процессор", self.post)
@@ -103,12 +110,16 @@ class MachineDialog(QDialog):
         self.clear.setValue(m.clearance)
         self.notes.setText(m.notes)
         self.inv_y.setChecked(bool(m.invert_y))
+        self.park.setChecked(bool(m.park))
+        self.px.setValue(m.park_x)
+        self.py.setValue(m.park_y)
         self.st.setValue("machine_current", m.name)
 
     def _collect(self) -> Machine:
         return Machine(self.name.text().strip() or "Станок", self.orient.currentData(), self.origin.currentData(),
                        self.zref.currentData(), self.tx.value(), self.ty.value(), self.post.currentData() or "",
-                       self.home.value(), self.clear.value(), self.notes.text(), invert_y=self.inv_y.isChecked())
+                       self.home.value(), self.clear.value(), self.notes.text(), invert_y=self.inv_y.isChecked(),
+                       park=self.park.isChecked(), park_x=self.px.value(), park_y=self.py.value())
 
     def _save(self):
         old = self.cb.currentText()

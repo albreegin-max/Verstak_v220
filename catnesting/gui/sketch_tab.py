@@ -15,9 +15,10 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogBut
                                QFrame, QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene,
                                QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMessageBox, QPushButton, QToolButton, QTreeWidget, QTreeWidgetItem,
-                               QVBoxLayout, QWidget)
+                               QGridLayout, QSpinBox, QTabWidget, QCheckBox, QRadioButton, QVBoxLayout, QWidget)
 
 from ..core.layers import parse_layer
+from .sketch_icons import icon
 from .node_edit import NodeBar, NodeEditor, tool_cursor, tool_icon
 from ..sketch.dxf import write_dxf
 from ..sketch.model import (Entity, Sketch, arc_three_points, layer_color, layer_title, op_layer_name, rect_entity,
@@ -718,6 +719,103 @@ class GridDialog(QDialog):
         f.addRow(bb)
 
 
+class XformDialog(QDialog):
+    """Точные преобразования: сдвиг на длину, поворот на градусы вокруг точки, отражение, размер."""
+    TITLES = {"move": "Сдвиг на размер", "rotate": "Поворот", "mirror": "Отражение", "size": "Размер"}
+
+    def __init__(self, kind: str, box, parent=None):
+        super().__init__(parent)
+        self.kind, self.box = kind, box
+        self.setWindowTitle(self.TITLES[kind])
+        self.setMinimumWidth(360)
+        w, h = box[2] - box[0], box[3] - box[1]
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"Выбрано: габарит <b>{w:.2f} × {h:.2f}</b> мм · левый нижний угол ({box[0]:.2f}; {box[1]:.2f})"))
+        f = QFormLayout()
+
+        def spin(lo, hi, val, dec=2, suf=" мм", step=1.0):
+            sp = QDoubleSpinBox()
+            sp.setRange(lo, hi)
+            sp.setDecimals(dec)
+            sp.setSingleStep(step)
+            sp.setValue(val)
+            sp.setSuffix(suf)
+            return sp
+        self.copy = QCheckBox("Оставить оригинал (сделать копию)")
+        if kind == "move":
+            self.dx, self.dy = spin(-100000, 100000, 0.0), spin(-100000, 100000, 0.0)
+            self.cnt = QSpinBox()
+            self.cnt.setRange(1, 500)
+            self.cnt.setValue(1)
+            self.cnt.setToolTip("1 — просто сдвиг. Больше 1 — размножить рядом с шагом сдвига (всего экземпляров с оригиналом).")
+            f.addRow("По X", self.dx)
+            f.addRow("По Y", self.dy)
+            f.addRow("Всего экземпляров", self.cnt)
+        elif kind == "rotate":
+            self.ang = spin(-360, 360, 90.0, 2, "°", 5.0)
+            self.about = QComboBox()
+            for k, t in (("center", "Центр выбранного"), ("origin", "Начало координат (0; 0)"), ("point", "Заданная точка")):
+                self.about.addItem(t, k)
+            self.px, self.py = spin(-100000, 100000, 0.0), spin(-100000, 100000, 0.0)
+            f.addRow("Угол (+ против часовой)", self.ang)
+            f.addRow("Вокруг", self.about)
+            f.addRow("Точка X", self.px)
+            f.addRow("Точка Y", self.py)
+            self.about.currentIndexChanged.connect(lambda *_: (self.px.setEnabled(self.about.currentData() == "point"),
+                                                              self.py.setEnabled(self.about.currentData() == "point")))
+            self.px.setEnabled(False)
+            self.py.setEnabled(False)
+            lay.addLayout(f)
+            lay.addWidget(self.copy)
+        elif kind == "mirror":
+            self.rx = QRadioButton("Относительно оси X (по вертикали вверх-вниз)")
+            self.ry = QRadioButton("Относительно оси Y (слева-направо)")
+            self.rl = QRadioButton("Относительно выбранной линии (выберите её последней)")
+            self.rx.setChecked(True)
+            for r in (self.rx, self.ry, self.rl):
+                lay.addWidget(r)
+            self.copy.setChecked(True)
+            lay.addWidget(self.copy)
+        elif kind == "size":
+            self.pct = spin(0.1, 10000, 100.0, 2, " %", 5.0)
+            self.nw = spin(0.01, 1000000, max(w, 0.01))
+            self.nh = spin(0.01, 1000000, max(h, 0.01))
+            f.addRow("Масштаб", self.pct)
+            f.addRow("Ширина", self.nw)
+            f.addRow("Высота", self.nh)
+            self._lock = False
+            self.pct.valueChanged.connect(lambda v: self._set_from(v / 100.0))
+            self.nw.valueChanged.connect(lambda v: self._set_from(v / max(w, 1e-9)) if not self._lock and w > 1e-9 else None)
+            self.nh.valueChanged.connect(lambda v: self._set_from(v / max(h, 1e-9)) if not self._lock and h > 1e-9 else None)
+            lay.addLayout(f)
+            lay.addWidget(QLabel("<i>Размер меняется пропорционально, от центра выбранного.</i>"))
+        if kind == "move":
+            lay.addLayout(f)
+            lay.addWidget(self.copy)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _set_from(self, k: float):
+        self._lock = True
+        w, h = self.box[2] - self.box[0], self.box[3] - self.box[1]
+        self.pct.setValue(k * 100.0)
+        self.nw.setValue(w * k)
+        self.nh.setValue(h * k)
+        self._lock = False
+
+    def values(self) -> dict:
+        if self.kind == "move":
+            return {"dx": self.dx.value(), "dy": self.dy.value(), "count": self.cnt.value(), "copy": self.copy.isChecked()}
+        if self.kind == "rotate":
+            return {"angle": self.ang.value(), "about": self.about.currentData(), "px": self.px.value(), "py": self.py.value(),
+                    "copy": self.copy.isChecked()}
+        if self.kind == "mirror":
+            return {"axis": "x" if self.rx.isChecked() else "y" if self.ry.isChecked() else "line", "copy": self.copy.isChecked()}
+        return {"scale": self.pct.value() / 100.0}
+
+
 class SketchTab(QWidget):
     def __init__(self, to_layout=None, materials=None, parent=None):
         super().__init__(parent)
@@ -731,22 +829,26 @@ class SketchTab(QWidget):
         root.setContentsMargins(8, 6, 8, 6)
         # ---------------- верхняя панель
         top = QHBoxLayout()
-        self.btn3d = QPushButton("3D вид")
-        self.btn3d.setCheckable(True)
-        self.btn3d.setToolTip("Вращение плоскости чертежа и толщина детали. В 3D: правая кнопка мыши + движение — повернуть.")
-        self.btn3d.clicked.connect(self._mode3d)
-        for text, fn, tip in (("Отменить", self._undo, "Ctrl+Z"), ("Вернуть", self._redo, "Ctrl+Y"),
-                              ("Удалить", self._delete, "Del"),
-                              ("Склеить концы", self._join, "Склеить отрезки с совпадающими концами в замкнутый контур"),
-                              ("Проверить", self._check, "Найти разомкнутые контуры, дубли, нулевые элементы"),
-                              ("Показать всё", self._fit, ""), ("Сетка…", self._grid_dialog, "Размер поля, шаг, длина осей"),
-                              ("Открыть DXF…", self._open, ""), ("Сохранить DXF…", self._save, "")):
-            b = QPushButton(text)
+        def ibtn(name, fn, tip, checkable=False, size=26):
+            b = QToolButton()
+            b.setIcon(icon(name, size))
+            b.setIconSize(QSize(size, size))
             b.setToolTip(tip)
+            b.setCheckable(checkable)
+            b.setAutoRaise(False)
             b.setFocusPolicy(Qt.NoFocus)
+            b.setMinimumSize(38, 36)
             b.clicked.connect(fn)
-            top.addWidget(b)
-            if text == "Показать всё":
+            return b
+        self.btn3d = ibtn("3d", self._mode3d, "3D вид: вращение плоскости чертежа и толщина детали.\nВ 3D правая кнопка мыши + движение — повернуть.", True)
+        for name, fn, tip in (("undo", self._undo, "Отменить [Ctrl+Z]"), ("redo", self._redo, "Вернуть [Ctrl+Y]"),
+                              ("delete", self._delete, "Удалить выбранное [Delete]"),
+                              ("join", self._join, "Склеить концы: отрезки с совпадающими концами → замкнутый контур"),
+                              ("check", self._check, "Проверить эскиз: разомкнутые контуры, дубли, нулевые элементы"),
+                              ("fit", self._fit, "Показать всё"), ("grid", self._grid_dialog, "Сетка: размер поля, шаг, длина осей"),
+                              ("open", self._open, "Открыть чертёж DXF в эскиз…"), ("save", self._save, "Сохранить эскиз в DXF…")):
+            top.addWidget(ibtn(name, fn, tip))
+            if name == "fit":
                 top.addWidget(self.btn3d)
         top.addStretch(1)
         b_con = QPushButton("В конструктор →")
@@ -782,33 +884,47 @@ class SketchTab(QWidget):
             two.addWidget(b)
             self.tool_btns[key] = b
         left.addLayout(two)
+        grid = QGridLayout()
+        n = 0
         for key, name, sc, hint in TOOLS:
             if key in ("select", "node"):
                 continue
             b = QToolButton()
-            b.setText(name)
+            b.setIcon(icon(key, 28))
+            b.setIconSize(QSize(28, 28))
             b.setCheckable(True)
             b.setAutoExclusive(True)
-            b.setToolTip(f"{hint}  [{sc}]")
+            b.setToolTip(f"<b>{name}</b> [{sc}]<br>{hint}")
             b.setFocusPolicy(Qt.NoFocus)
-            b.setMinimumWidth(122)
+            b.setMinimumSize(58, 44)
             b.clicked.connect(lambda _=False, k=key: self._tool(k))
-            left.addWidget(b)
+            grid.addWidget(b, n // 2, n % 2)
             self.tool_btns[key] = b
+            n += 1
+        left.addLayout(grid)
         self.tool_btns["select"].setChecked(True)
         left.addSpacing(6)
         left.addWidget(QLabel("<b>Объекты</b>"))
-        for text, fn, tip in (("Объединить", self._combine, "Объединить выбранное в один объект (выбирается и двигается целиком)"),
-                              ("Разъединить", self._ungroup, "Разбить объединённый объект"),
-                              ("Слияние", lambda: self._bool("union"), "Слить пересекающиеся контуры в один (исходные заменяются)"),
-                              ("Вычитание", lambda: self._bool("diff"), "Из первого выбранного вычесть остальные (порядок выбора важен; Shift+клик)"),
-                              ("Пересечение", lambda: self._bool("inter"), "Создать контур на пересечении выбранных; исходные остаются")):
-            b = QPushButton(text)
+        og = QGridLayout()
+        for n, (name, fn, tip) in enumerate((
+                ("combine", self._combine, "<b>Объединить</b><br>Собрать выбранное в один объект (выбирается и двигается целиком)"),
+                ("ungroup", self._ungroup, "<b>Разъединить</b><br>Разбить объединённый объект"),
+                ("union", lambda: self._bool("union"), "<b>Слияние</b><br>Слить пересекающиеся контуры в один (исходные заменяются)"),
+                ("diff", lambda: self._bool("diff"), "<b>Вычитание</b><br>Из первого выбранного вычесть остальные (порядок выбора важен: Shift+клик)"),
+                ("inter", lambda: self._bool("inter"), "<b>Пересечение</b><br>Создать контур на пересечении выбранных; исходные остаются"),
+                ("move", self._xform_move, "<b>Сдвиг на размер…</b><br>Сдвинуть или размножить выбранное на заданную длину"),
+                ("rotate", self._xform_rotate, "<b>Поворот…</b><br>Повернуть на заданный угол вокруг точки"),
+                ("mirror", self._xform_mirror, "<b>Отражение…</b><br>Зеркало по оси X, оси Y или по выбранной линии"),
+                ("size", self._xform_size, "<b>Размер…</b><br>Изменить размер выбранного (пропорционально)"))):
+            b = QToolButton()
+            b.setIcon(icon(name, 28))
+            b.setIconSize(QSize(28, 28))
             b.setToolTip(tip)
             b.setFocusPolicy(Qt.NoFocus)
-            b.setMinimumWidth(122)
-            b.clicked.connect(fn)
-            left.addWidget(b)
+            b.setMinimumSize(58, 44)
+            b.clicked.connect(lambda _=False, f=fn: f())
+            og.addWidget(b, n // 2, n % 2)
+        left.addLayout(og)
         left.addSpacing(6)
         left.addWidget(QLabel("Ширина паза"))
         self.sp_slot = QDoubleSpinBox()
@@ -969,6 +1085,94 @@ class SketchTab(QWidget):
         self.view.ne.reset()
         self.view.rebuild()
         self.lb_status.setText(msg)
+
+    # ---------------------------------------------------------------- преобразования с точными значениями
+    def _sel_ids(self):
+        ids = set(self.view.sel)
+        if not ids:
+            self.lb_status.setText("Сначала выберите объекты (инструмент «Выбор»).")
+        return ids
+
+    def _sel_box(self, ids):
+        bs = [e.bbox() for e in self.sk.entities if e.id in ids]
+        return min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs)
+
+    def _after_xform(self, msg):
+        self.view.rebuild()
+        self.lb_status.setText(msg)
+
+    def _xform_move(self):
+        ids = self._sel_ids()
+        if not ids:
+            return
+        d = XformDialog("move", self._sel_box(ids), self)
+        if d.exec() != QDialog.Accepted:
+            return
+        v = d.values()
+        n = max(1, v["count"])
+        if n > 1:
+            out = self.sk.array_linear(ids, v["dx"], v["dy"], n)
+            self._after_xform(f"Размножено: ещё {len(out)} шт. с шагом {v['dx']:g} × {v['dy']:g} мм.")
+        elif v["copy"]:
+            self.sk.move(ids, v["dx"], v["dy"], copy_=True)
+            self._after_xform(f"Копия со сдвигом {v['dx']:g} × {v['dy']:g} мм.")
+        else:
+            self.sk.move(ids, v["dx"], v["dy"])
+            self._after_xform(f"Сдвиг на {v['dx']:g} × {v['dy']:g} мм.")
+
+    def _xform_rotate(self):
+        ids = self._sel_ids()
+        if not ids:
+            return
+        box = self._sel_box(ids)
+        d = XformDialog("rotate", box, self)
+        if d.exec() != QDialog.Accepted:
+            return
+        v = d.values()
+        cx, cy = {"center": ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), "origin": (0.0, 0.0), "point": (v["px"], v["py"])}[v["about"]]
+        self.sk.rotate(ids, cx, cy, v["angle"], copy_=v["copy"])
+        self._after_xform(f"Поворот на {v['angle']:g}° вокруг ({cx:.1f}; {cy:.1f}).")
+
+    def _xform_mirror(self):
+        ids = self._sel_ids()
+        if not ids:
+            return
+        d = XformDialog("mirror", self._sel_box(ids), self)
+        if d.exec() != QDialog.Accepted:
+            return
+        v = d.values()
+        if v["axis"] == "x":
+            p0, p1, rest = (0.0, 0.0), (1.0, 0.0), ids
+        elif v["axis"] == "y":
+            p0, p1, rest = (0.0, 0.0), (0.0, 1.0), ids
+        else:                                               # по выбранной линии: последняя выбранная — ось, остальные отражаются
+            order = [i for i in self.view.order if i in ids]
+            axis = self.sk.get(order[-1]) if order else None
+            if axis is None or axis.kind not in ("line", "poly", "path") or len(ids) < 2:
+                self.lb_status.setText("Для отражения по линии выберите объект(ы) и линию-ось последней (Shift+клик).")
+                return
+            o = axis.outline(0.1)
+            p0, p1 = tuple(o[0]), tuple(o[-1])
+            rest = ids - {axis.id}
+        out = self.sk.mirror(rest, p0, p1, copy_=v["copy"])
+        self._after_xform(f"Отражено объектов: {len(out) or len(rest)}.")
+
+    def _xform_size(self):
+        ids = self._sel_ids()
+        if not ids:
+            return
+        box = self._sel_box(ids)
+        d = XformDialog("size", box, self)
+        if d.exec() != QDialog.Accepted:
+            return
+        k = d.values()["scale"]
+        if abs(k - 1.0) < 1e-9 or k <= 0:
+            return
+        import numpy as _np
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        m = _np.array([[k, 0, cx - k * cx], [0, k, cy - k * cy], [0, 0, 1.0]])
+        self.sk.transform(ids, m)
+        self._after_xform(f"Масштаб {k * 100:g}%: {(box[2] - box[0]) * k:.2f} × {(box[3] - box[1]) * k:.2f} мм.")
 
     def _open(self):
         p, _ = QFileDialog.getOpenFileName(self, "Открыть чертёж в эскиз", "", "Чертежи (*.dxf *.svg);;Все файлы (*)")

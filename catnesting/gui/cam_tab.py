@@ -272,6 +272,8 @@ class PathDialog(QDialog):
         self.op.setCurrentIndex(max(0, self.op.findData(path.op)))
         self.depth = _d(0, 200, path.depth_value, 2, " мм", 0.5)
         self.depth.setToolTip("0 — насквозь (толщина + доп. глубина)")
+        self.allow = _d(-10, 10, getattr(path, "allowance", 0.0), 2, " мм", 0.01)
+        self.allow.setToolTip("Припуск: + оставляет материал, − снимает с запасом. Для реза «вдоль вектора» не действует.")
         self.side = QComboBox()
         for k, v in SIDES.items():
             self.side.addItem(v, k)
@@ -293,6 +295,7 @@ class PathDialog(QDialog):
         f.addRow("Тип обработки", self.op)
         f.addRow("Глубина (0 — насквозь)", self.depth)
         f.addRow("Сторона фрезы", self.side)
+        f.addRow("Припуск ±", self.allow)
         f.addRow("Фрезерование", self.climb)
         f.addRow("Врезание", self.plunge)
         f.addRow("Толщина плиты", self.thick)
@@ -316,6 +319,7 @@ class PathDialog(QDialog):
         p.tool = self.tools[self.tool.currentData()]
         p.op = self.op.currentData()
         p.depth_value = self.depth.value()
+        p.allowance = self.allow.value()
         p.side = self.side.currentData()
         p.climb = self.climb.currentIndex() == 1
         p.plunge = self.plunge.currentData()
@@ -446,13 +450,17 @@ class MakeDialog(QDialog):
         self.side.currentIndexChanged.connect(lambda *_: self._op_changed())
         self.side.installEventFilter(self)
         self.depth = _d(0, 200, last.get("depth", 0.0), 2, " мм", 0.5)
-        self.depth.setToolTip("0 — насквозь, либо глубина из слоя")
+        self.depth.setToolTip("0 — глубина берётся из слоя (Z_…, NZ_…, VO_…), а если в слое её нет — насквозь")
+        self.allow = _d(-10, 10, last.get("allowance", 0.0), 2, " мм", 0.01)
+        self.allow.setToolTip("Припуск: + оставляет материал на стенке (фреза дальше от готового контура), − снимает с запасом.\n"
+                              "Для реза «вдоль вектора» не действует.")
         self.climb = QComboBox()
         for k, v in self.CLIMB.items():
             self.climb.addItem(v, k)
         self.climb.setCurrentIndex(max(0, self.climb.findData(last.get("climb", "tool"))))
         f.addRow("Сторона фрезы", self.side)
-        f.addRow("Глубина (0 — насквозь)", self.depth)
+        f.addRow("Глубина (0 — по слою)", self.depth)
+        f.addRow("Припуск ±", self.allow)
         f.addRow("Направление", self.climb)
         self.order = QComboBox()
         for k, v in ORDERS.items():
@@ -495,7 +503,7 @@ class MakeDialog(QDialog):
     def values(self) -> dict:
         op = next((k for k, r in self.rb.items() if r.isChecked()), "cut")
         return {"op": op, "side": self.side.currentData(), "depth": self.depth.value(), "climb": self.climb.currentData(),
-                "order": self.order.currentData()}
+                "order": self.order.currentData(), "allowance": self.allow.value()}
 
 
 class MachinePage(QWidget):
@@ -1195,6 +1203,7 @@ class MachinePage(QWidget):
         lst = self.sheet_paths.setdefault(i, [])
         have = {p.loop.id for p in lst}
         made = skipped = 0
+        narrow: list = []
         loops = {l.id: l for l in self.sheet_loops.get(i, [])}
         m = self._cur_machine()
         try:
@@ -1205,16 +1214,22 @@ class MachinePage(QWidget):
         for k in order:
             if k in have:
                 continue
-            p = default_path(loops[k], tool, th, climb=cl, op=mk["op"], side=mk["side"], depth=mk["depth"])
+            p = default_path(loops[k], tool, th, climb=cl, op=mk["op"], side=mk["side"], depth=mk["depth"], allowance=mk.get("allowance", 0.0))
             if p.contour() is None:
                 skipped += 1
+                _pp = np.vstack([loops[k].pts, loops[k].pts[:1]])
+                _per = float(np.hypot(*np.diff(_pp, axis=0).T).sum())
+                narrow.append(2 * loops[k].area / max(_per, 1e-9))
                 continue
             lst.append(p)
             made += 1
         self._refresh_view()
         msg = f"Создано траекторий: {made}."
         if skipped:
-            msg += f" Не создано {skipped}: фреза Ø{tool.diameter:g} не помещается в контур."
+            msg += f" Не создано {skipped}: фреза Ø{tool.diameter:g} не помещается в контур"
+            if narrow:
+                msg += f" (ширина самого узкого ≈ {min(narrow):.1f} мм; шире ≈ {max(narrow):.1f} мм)"
+            msg += "."
         n_open = getattr(self.sheet_loops.get(i), "skipped_open", 0)
         if n_open:
             msg += f" Незамкнутых линий (пазы) пропущено: {n_open}."
@@ -1232,7 +1247,7 @@ class MachinePage(QWidget):
         src = lst[ks[0]]
         for k in ks[1:]:                       # несколько траекторий: параметры первой переносятся на остальные (кроме названия и точки врезания)
             p = lst[k]
-            for fld in ("tool", "op", "depth_value", "side", "climb", "plunge", "thickness", "depth_extra", "last_pass", "feed", "plunge_feed"):
+            for fld in ("tool", "op", "depth_value", "side", "climb", "plunge", "thickness", "depth_extra", "last_pass", "feed", "plunge_feed", "allowance"):
                 setattr(p, fld, getattr(src, fld))
         self._refresh_view(select=ks)
 
