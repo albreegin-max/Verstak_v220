@@ -51,7 +51,14 @@ def test_single_pass_one_level_and_warnings():
     p = default_path(Loop(0, 0, "outer", q, part=0), t, 16.0, single_pass=True)
     mv = contour_moves([(c, True) for c in p.contours()], p.cam_settings(arcs=False, home_z=50, clearance=5))
     zs = sorted({round(m.z, 3) for m in mv if m.kind == "feed" and m.z is not None})
-    assert min(zs) == -16.2 and len([z for z in zs if z < 0]) == 1        # один уровень реза на всю глубину
+    # В координатах Z при рамповом врезании допустимы промежуточные значения.
+    # Число уровней резания проверяем по плану проходов, а не по точкам рампы.
+    from catnesting.cam.toolpath import passes
+    cs_single = p.cam_settings(arcs=False, home_z=50, clearance=5)
+    assert min(zs) == -16.2                                  # рампа дошла до полной глубины
+    assert passes(cs_single.thickness + cs_single.overcut,
+                  cs_single.max_step, cs_single.last_pass,
+                  cs_single.first_pass) == [-16.2]           # один проход по Z
     p2 = default_path(Loop(0, 0, "outer", q, part=0), t, 16.0)
     mv2 = contour_moves([(c, True) for c in p2.contours()], p2.cam_settings(arcs=False, home_z=50, clearance=5))
     assert sorted({round(m.z, 2) for m in mv2 if m.kind == "feed" and m.z is not None})[:4] != [-16.2]
