@@ -112,6 +112,7 @@ class PathView(QGraphicsView):
         self.gap_fn = None                     # функция «текущий отступ» (диаметр выбранной фрезы)
         self._drag = None
         self._pitems: dict = {}
+        self.problems: set = set()
         self._drag_guides = []
         self._hidden = []
         self.sc.selectionChanged.connect(self._sel)
@@ -352,6 +353,14 @@ class PathView(QGraphicsView):
                 nxt += gap
             run += L
 
+    def set_problems(self, ks):
+        """Траектории с предупреждениями рисуются красным (перерисовываются только изменившиеся)."""
+        new = set(ks)
+        old, self.problems = self.problems, new
+        for k in sorted(old ^ new):
+            if k in self._pitems:
+                self.redraw_path(k)
+
     def set_highlight(self, ks, scroll: bool = True):
         """Подсветка выбранных в списке траекторий на листе."""
         self.hl_ks = list(ks)
@@ -412,6 +421,8 @@ class PathView(QGraphicsView):
 
     def _draw_one(self, k: int, p):
         col = QColor(95, 140, 170)                                # все траектории — один спокойный серо-голубой
+        if k in self.problems:
+            col = QColor(220, 60, 50)                             # траектория с предупреждением предполётной проверки
         ink = QColor(28, 30, 36)                                  # стрелки направления — почти чёрные
         mine = self._pitems[k] = []
         for _once in (0,):

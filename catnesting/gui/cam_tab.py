@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QTreeWidget, QAbstractItemView, QButtonGroup, QCh
 
 from ..cam.machine import ORIENT, ORIGINS, Z_REFS, load_machines
 from ..cam.tools import KINDS, MAT_GROUPS, PLUNGE, READY_KINDS, Tool, load_groups, load_tools, save_groups, save_tools
+from ..cam.preflight import check as preflight_check, format_issues, problem_set
 from ..cam.paths import ORDERS, detach_part, OPS, order_loops, PLUNGE_NAME, PLUNGE_SYMBOL, SIDES, CamPath, default_path, extract_loops, path_warnings, paths_program, sheet_signature
 from .path_view import PathView
 from .widgets import Section
@@ -748,6 +749,10 @@ class MachinePage(QWidget):
         self.btn_unextra.setEnabled(False)
         self.btn_unextra.clicked.connect(self._remove_extra)
         right.addWidget(self.btn_unextra)
+        self.btn_check = QPushButton("✔ Проверить перед G-кодом")
+        self.btn_check.setToolTip("Предупреждения: выход за поле, глубина, фреза не помещается, дубли и т. п. Ничего не блокирует.")
+        self.btn_check.clicked.connect(self._show_checks)
+        right.addWidget(self.btn_check)
         self.btn_save = QPushButton("Сохранить G-код…")
         self.btn_save.clicked.connect(self._save_program)
         right.addWidget(self.btn_save)
@@ -1422,6 +1427,12 @@ class MachinePage(QWidget):
         from PySide6.QtWidgets import QTreeWidgetItem
         lst = self.sheet_paths.get(self._cur_sheet(), [])
         keep = set(select) if select is not None else set(self._selected_ks())
+        issues = self._issues()
+        bad_tips: dict = {}
+        for i_ in issues:
+            if i_.k >= 0:
+                bad_tips.setdefault(i_.k, []).append(i_.text)
+        self.view.set_problems(set(bad_tips))
         self.paths.blockSignals(True)
         self.paths.clear()
         groups: dict = {}
@@ -1436,6 +1447,10 @@ class MachinePage(QWidget):
                 groups[key] = g
             it = QTreeWidgetItem([self.path_label(k, p), ""])
             it.setData(0, Qt.UserRole, k)
+            if k in bad_tips:
+                it.setText(0, "⚠ " + it.text(0))
+                it.setForeground(0, QBrush(QColor(230, 80, 70)))
+                it.setToolTip(0, "\n".join(bad_tips[k]))
             self._style_state(it, p.enabled)
             g.addChild(it)
             if k in keep:
@@ -1691,6 +1706,27 @@ class MachinePage(QWidget):
             self._update_3d()
             self.lb_sel.setText(f"Точка врезания траектории {k + 1} задана вручную ({x:.1f}; {y:.1f}).")
 
+    def _issues(self):
+        i = self._cur_sheet()
+        lst = self.sheet_paths.get(i, [])
+        if not lst:
+            return []
+        try:
+            m = self.machines[self.cb_machine.currentIndex()] if self.machines else None
+            W, H = self._dims(i)
+            return preflight_check(lst, m, W, H, self._outside_parts(i))
+        except Exception:
+            return []
+
+    def _show_checks(self):
+        iss = self._issues()
+        if not self.sheet_paths.get(self._cur_sheet()):
+            QMessageBox.information(self, "Проверка", "Нет траекторий на этом листе.")
+        elif iss:
+            QMessageBox.warning(self, "Проверка перед G-кодом", f"Найдено предупреждений: {len(iss)}\n\n{format_issues(iss)}\n\nТраектории с предупреждениями отмечены красным ⚠ в списке и на листе.")
+        else:
+            QMessageBox.information(self, "Проверка перед G-кодом", "✔ Замечаний нет.")
+
     def _save_program(self):
         from PySide6.QtWidgets import QFileDialog
         from ..cam.post import Post
@@ -1703,6 +1739,12 @@ class MachinePage(QWidget):
             return
         if len(lst) < len(self.sheet_paths.get(i, [])):
             QMessageBox.warning(self, "Программа", "⚠ Траектории деталей за границей листа в программу не попадут.")
+        iss = self._issues()
+        if iss:
+            r = QMessageBox.warning(self, "Проверка перед G-кодом", f"Найдено предупреждений: {len(iss)}\n\n{format_issues(iss)}\n\nВсё равно сохранить программу?",
+                                    QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+            if r != QMessageBox.Yes:
+                return
         m = self.machines[self.cb_machine.currentIndex()] if self.machines else None
         posts = list_posts()
         pick = None
