@@ -90,3 +90,42 @@ def test_first_last_passes_and_priority():
     assert cs.first_pass == 0.0 and cs.last_pass == 0.0
     p.first_pass = 3.0
     assert p.cam_settings(arcs=False, home_z=50, clearance=5).first_pass == 3.0
+
+
+def test_offset_slot_with_dxf_noise():
+    """Паз из DXF с «шумом» (повторные вершины на 1e-6 мм после поворота детали): раньше offset_loop ложно говорил «не помещается»."""
+    import math
+    from catnesting.cam.toolpath import offset_loop
+    L, R = 75.0, 5.0
+    pts = []
+    for a in np.linspace(-math.pi / 2, math.pi / 2, 17):
+        pts.append((L + R * math.cos(a), R * math.sin(a)))
+    for a in np.linspace(math.pi / 2, 3 * math.pi / 2, 17):
+        pts.append((R * math.cos(a), R * math.sin(a)))
+    noisy = []
+    rng = np.random.default_rng(1)
+    for p in pts:
+        noisy.append(p)
+        noisy.append((p[0] + rng.normal(0, 2e-6), p[1] + rng.normal(0, 2e-6)))
+    ang = math.radians(33)
+    c, s = math.cos(ang), math.sin(ang)
+    q = np.array([(x * c - y * s + 300, x * s + y * c + 800) for x, y in noisy])
+    assert offset_loop(q, -2.0) is not None
+    assert offset_loop(q, -6.0) is None
+
+
+def test_contours_cache_invalidation():
+    from catnesting.cam.paths import Loop, default_path
+    from catnesting.cam.tools import Tool
+    q = np.array([(0, 0), (200, 0), (200, 100), (0, 100)], float)
+    L = Loop(0, 0, "outer", q.copy(), part=0)
+    p = default_path(L, Tool(diameter=6.0), 16.0)
+    a = p.contours()[0]
+    a[:] = 0                                              # правка копии не портит кэш
+    b = p.contours()[0]
+    assert abs(b).max() > 1
+    L.pts += 50.0                                         # деталь сдвинули на месте
+    c = p.contours()[0]
+    assert abs(c[:, 0].min() - b[:, 0].min() - 50.0) < 1e-6
+    p.start_xy = (L.pts[1][0] + 3, L.pts[1][1])
+    assert not np.allclose(p.contours()[0][0], c[0])
