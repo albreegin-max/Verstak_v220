@@ -42,8 +42,18 @@ def _blob(sf) -> bytes:
     b = getattr(sf, "blob", None)
     if b:
         return b
-    with open(sf.raw.path, "rb") as f:
-        return f.read()
+    if os.path.isfile(sf.raw.path):
+        with open(sf.raw.path, "rb") as f:
+            return f.read()
+    # у эскиза нет файла на диске (деталь пришла из вкладки «Эскиз»): собираем DXF из его контуров и запоминаем
+    from .sketch.dxf import write_dxf
+    from .sketch.model import Sketch
+    sk = Sketch.from_raw(sf.raw, os.path.splitext(os.path.basename(sf.raw.path))[0] or "Эскиз")
+    tmp = os.path.join(tempfile.mkdtemp(prefix="CatNesting_sk_"), "sketch.dxf")
+    write_dxf(sk, tmp)
+    with open(tmp, "rb") as f:
+        sf.blob = f.read()
+    return sf.blob
 
 
 def _layout_of(results, index_of) -> list:

@@ -19,7 +19,7 @@ class Material:
     tool_diameter: float = 0.0   # диаметр фрезы, мм
     count: int = 0               # лимит листов (0 — сколько потребуется; для комплектов — 10 по умолчанию)
     texture_vertical: bool = False   # текстура вдоль ширины листа
-    origin: str = "tl"              # угол листа, от которого укладываются детали (bl/br/tl/tr)
+    origin: str = "bl"              # угол листа, от которого укладываются детали (bl/br/tl/tr)
     color: str = "#f2f2ee"
     texture: str = "plain"       # plain / wood / plywood / mdf / hdf / image
     image_b64: str = ""          # своя картинка (уменьшенная), если texture == "image"
@@ -87,7 +87,7 @@ class Library:
                 self.add(dataclasses.replace(m))
 
     def to_json(self) -> str:
-        return json.dumps({"v": 2, "groups": {g: [dataclasses.asdict(m) for m in ms] for g, ms in self.groups.items()}},
+        return json.dumps({"v": 3, "groups": {g: [dataclasses.asdict(m) for m in ms] for g, ms in self.groups.items()}},
                           ensure_ascii=False)
 
     @staticmethod
@@ -95,13 +95,13 @@ class Library:
         lib = Library()
         names = {f.name for f in dataclasses.fields(Material)}
         data = json.loads(text)
-        old = int(data.get("v", 1)) < 2          # старые библиотеки хранили угол «bl» по умолчанию: раскладка всегда от левого верхнего
+        old = int(data.get("v", 1)) < 3          # старые библиотеки хранили угол «bl» по умолчанию: раскладка всегда вертикальная, старт слева-снизу
         for g, ms in data.get("groups", {}).items():
             lib.groups[g] = []
             for d in ms:
                 m = Material(**{k: v for k, v in d.items() if k in names})
                 if old:
-                    m.origin = "tl"
+                    m.origin = "bl"
                 lib.groups[g].append(m)
         return lib
 

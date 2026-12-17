@@ -25,6 +25,7 @@ class CamSettings:
     overcut: float = 0.2           # заглубление ниже плиты, мм (Z=0 — верх плиты): глубина 16,2 при толщине 16
     max_step: float = 10.0         # шаг по Z (макс. глубина за проход)
     last_pass: float = 1.0         # толщина последнего прохода (0 — не выделять)
+    first_pass: float = 0.0        # глубина первого прохода (0 — не выделять): аккуратный первый заход
     clearance: float = 5.0         # высота быстрых перемещений над плитой (без рампы)
     home_z: float = 50.0           # безопасная высота (в посте [ZH])
     flat_tol: float = 0.01         # точность разбиения кривых на отрезки
@@ -188,14 +189,18 @@ def sheet_toolpaths(sheet, cs: CamSettings):
     return [(q, True) for q in seq], warn
 
 
-def passes(depth: float, step: float, last: float = 0.0) -> list[float]:
-    """Уровни Z (отрицательные). Последний проход толщиной `last` отдельно, остальное — равными шагами не больше `step`."""
-    if last > 0 and depth > last + 0.05:
-        rough = depth - last
-        n = max(1, math.ceil(rough / step - 1e-9))
-        return [-rough * (k + 1) / n for k in range(n)] + [-depth]
-    n = max(1, math.ceil(depth / step - 1e-9))
-    return [-depth * (k + 1) / n for k in range(n)]
+def passes(depth: float, step: float, last: float = 0.0, first: float = 0.0) -> list[float]:
+    """Уровни Z (отрицательные). Первый проход — на глубину `first`, последний — толщиной `last`, между ними равные шаги не больше `step`."""
+    top = first if (first > 0 and first < depth - 0.05) else 0.0
+    bottom = depth - last if (last > 0 and depth - top > last + 0.05) else depth
+    out = [-top] if top > 0 else []
+    span = bottom - top
+    if span > 0.05:
+        n = max(1, math.ceil(span / step - 1e-9))
+        out += [-(top + span * (k + 1) / n) for k in range(n)]
+    if bottom < depth - 1e-9:
+        out.append(-depth)
+    return out or [-depth]
 
 
 def _bulge_move(p0, p1, b: float, f=None) -> Move:
@@ -234,39 +239,104 @@ def _ramp_index(q: np.ndarray, want: float) -> int:
     return max(1, min(k + 1, len(q) - 1))
 
 
+def _insert_at_length(q: np.ndarray, want: float):
+    """Вставить в замкнутый контур вершину на расстоянии want мм (по длине) от q[0]. -> (контур, индекс новой вершины, периметр)."""
+    n = len(q)
+    nxt = np.roll(q, -1, axis=0)
+    seg = np.hypot(*(nxt - q).T)
+    per = float(seg.sum())
+    want = max(0.0, min(want, per / 2.0))
+    acc = 0.0
+    for i in range(n):
+        if acc + seg[i] >= want - 1e-9 and seg[i] > 1e-9:
+            t = (want - acc) / seg[i]
+            if t >= 1 - 1e-9:
+                return q, (i + 1) % n if (i + 1) % n != 0 else n - 1, per
+            if t <= 1e-9:
+                return q, max(i, 1), per
+            pt = q[i] + (nxt[i] - q[i]) * t
+            return np.vstack([q[: i + 1], pt, q[i + 1:]]), i + 1, per
+        acc += seg[i]
+    return q, max(1, n - 1), per
+
+
+def straight_entry(cs: CamSettings) -> bool:
+    """Угол 90° — прямой вход (вертикально, без зигзага); меньше — наклонный вход под этим углом к поверхности."""
+    return cs.ramp_angle >= 89.5
+
+
+def _walk(pts, z0: float, z1: float, f: float) -> list[Move]:
+    """Спуск вдоль ломаной pts (первая точка — где стоим) от z0 до z1 строго пропорционально пройденной длине."""
+    d = np.hypot(*np.diff(np.asarray(pts, float), axis=0).T)
+    tot = float(d.sum())
+    out, acc = [], 0.0
+    for m in range(1, len(pts)):
+        acc += float(d[m - 1])
+        z = z0 + (z1 - z0) * (acc / tot if tot > 1e-12 else 1.0)
+        out.append(Move("feed", x=float(pts[m][0]), y=float(pts[m][1]), z=float(z), f=f))
+    return out
+
+
+class _Entry:
+    """Заход в контур: зигзаг вдоль первых L мм контура, а на малых контурах (отверстия) — спираль."""
+
+    def __init__(self, q: np.ndarray, cs: CamSettings):
+        self.cs = cs
+        self.tan = math.tan(math.radians(max(1.0, min(cs.ramp_angle, 89.0))))
+        self.q, self.k, self.per = _insert_at_length(np.asarray(q, float), cs.ramp_len)
+        self.helix = self.per <= 8.0 * max(cs.ramp_len, 1.0)
+        self.at = 0
+        if not self.helix:
+            ramp = self.q[: self.k + 1]
+            self.rlen = float(np.sum(np.hypot(*np.diff(ramp, axis=0).T)))
+
+    def descend(self, z_from: float, z_to: float) -> list[Move]:
+        """Опуститься с z_from до z_to; после вызова фреза стоит в начале (или конце входа) контура на глубине z_to."""
+        cs, mv = self.cs, []
+        dz = z_from - z_to
+        if dz <= 1e-9:
+            return mv
+        if self.helix:                                      # спираль: целое число витков по контуру
+            loop = np.vstack([self.q, self.q[:1]])
+            laps = max(1, math.ceil(dz / max(self.per * self.tan, 1e-6) - 1e-9))
+            for n in range(laps):
+                za = z_from - dz * n / laps
+                zb = z_from - dz * (n + 1) / laps
+                mv += _walk(loop, za, zb, cs.plunge_feed)
+            self.at = 0
+            return mv
+        legs = max(1, math.ceil(dz / max(self.rlen * self.tan, 1e-6) - 1e-9))
+        for n in range(legs):
+            za = z_from - dz * n / legs
+            zb = z_from - dz * (n + 1) / legs
+            pts = self.q[: self.k + 1] if self.at == 0 else self.q[: self.k + 1][::-1]
+            mv += _walk(pts, za, zb, cs.plunge_feed)
+            self.at = self.k if self.at == 0 else 0
+        return mv
+
+    def loop_from_here(self) -> np.ndarray:
+        return np.roll(self.q, -self.at, axis=0)
+
+
 def contour_moves(loops, cs: CamSettings) -> list[Move]:
     mv: list[Move] = []
-    zs = passes(cs.thickness + cs.overcut, cs.max_step, cs.last_pass)
-    tan = math.tan(math.radians(max(1.0, min(cs.ramp_angle, 89.0))))
+    zs = passes(cs.thickness + cs.overcut, cs.max_step, cs.last_pass, cs.first_pass)
     for q, closed in loops:
         mv.append(Move("rapid", z=cs.home_z))
         mv.append(Move("rapid", x=float(q[0][0]), y=float(q[0][1])))
-        if not (cs.ramp and len(q) > 4):
+        if not (cs.ramp and len(q) >= 3) or straight_entry(cs):
             mv.append(Move("rapid", z=cs.clearance))
             for z in zs:
                 mv.append(Move("feed", z=z, f=cs.plunge_feed))
                 mv += _cut_loop(q, cs, z)
             mv.append(Move("rapid", z=cs.home_z))
             continue
-        k = _ramp_index(q, cs.ramp_len)                 # рампа идёт вдоль первых ~ramp_len мм контура
-        rlen = float(np.sum(np.hypot(*(q[1:k + 1] - q[:k]).T)))
+        ent = _Entry(q, cs)
         z_prev = cs.ramp_start
         mv.append(Move("rapid", z=cs.ramp_start))
-        at = 0                                          # где стоим: 0 — в начале контура, k — в конце рампы
         for z in zs:
-            dz = z_prev - z
-            legs = max(1, math.ceil(dz / max(rlen * tan, 1e-6) - 1e-9))
-            for n in range(1, legs + 1):
-                zz = z_prev - dz * n / legs
-                idx = range(1, k + 1) if at == 0 else range(k - 1, -1, -1)
-                pts = [q[i] for i in idx]
-                for m, pt in enumerate(pts):
-                    t = (m + 1) / len(pts)
-                    zi = (z_prev - dz * (n - 1) / legs) + (zz - (z_prev - dz * (n - 1) / legs)) * t
-                    mv.append(Move("feed", x=float(pt[0]), y=float(pt[1]), z=float(zi), f=cs.plunge_feed))
-                at = k if at == 0 else 0
-            loop = np.roll(q, -at, axis=0)
-            mv += _cut_loop(loop, cs, z)
+            mv += ent.descend(z_prev, z)                    # вход на каждом проходе — заново, под заданным углом
+            mv += _cut_loop(ent.loop_from_here(), cs, z)    # дальше — по контуру на постоянной глубине
             z_prev = z
         mv.append(Move("rapid", z=cs.home_z))
     return mv
@@ -279,12 +349,10 @@ def pocket_moves(rings: list, cs: CamSettings) -> list[Move]:
     rings = [np.asarray(q, float) for q in rings if q is not None and len(q) >= 3]
     if not rings:
         return mv
-    zs = passes(cs.thickness + cs.overcut, cs.max_step, 0.0)
-    tan = math.tan(math.radians(max(1.0, min(cs.ramp_angle, 89.0))))
+    zs = passes(cs.thickness + cs.overcut, cs.max_step, 0.0, cs.first_pass)
     q0 = rings[0]
-    use_ramp = cs.ramp and len(q0) > 4
-    k = _ramp_index(q0, cs.ramp_len) if use_ramp else 0
-    rlen = float(np.sum(np.hypot(*(q0[1:k + 1] - q0[:k]).T))) if use_ramp else 0.0
+    use_ramp = cs.ramp and len(q0) >= 3 and not straight_entry(cs)
+    ent = _Entry(q0, cs) if use_ramp else None
     mv.append(Move("rapid", z=cs.home_z))
     mv.append(Move("rapid", x=float(q0[0][0]), y=float(q0[0][1])))
     z_prev = cs.ramp_start if use_ramp else 0.0
@@ -294,26 +362,14 @@ def pocket_moves(rings: list, cs: CamSettings) -> list[Move]:
             mv.append(Move("rapid", z=min(cs.clearance, z_prev + 1.0)))
             mv.append(Move("rapid", x=float(q0[0][0]), y=float(q0[0][1])))
             mv.append(Move("rapid", z=z_prev + 0.5))
-            if use_ramp:
-                z_prev_r = z_prev + 0.5
-            else:
-                z_prev_r = z_prev
+            z_prev_r = z_prev + 0.5
+            if ent is not None:
+                ent.at = 0
         else:
             z_prev_r = z_prev
         if use_ramp:
-            dz = z_prev_r - z
-            legs = max(1, math.ceil(dz / max(rlen * tan, 1e-6) - 1e-9))
-            at = 0
-            for n in range(1, legs + 1):
-                za = z_prev_r - dz * (n - 1) / legs
-                zb = z_prev_r - dz * n / legs
-                idx = range(1, k + 1) if at == 0 else range(k - 1, -1, -1)
-                pts = [q0[i] for i in idx]
-                for m, pt in enumerate(pts):
-                    t = (m + 1) / len(pts)
-                    mv.append(Move("feed", x=float(pt[0]), y=float(pt[1]), z=float(za + (zb - za) * t), f=cs.plunge_feed))
-                at = k if at == 0 else 0
-            mv += _cut_loop(np.roll(q0, -at, axis=0), cs, z)
+            mv += ent.descend(z_prev_r, z)
+            mv += _cut_loop(ent.loop_from_here(), cs, z)
         else:
             mv.append(Move("feed", z=z, f=cs.plunge_feed))
             mv += _cut_loop(q0, cs, z)

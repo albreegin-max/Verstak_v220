@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPolygonF
-from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem,
+from PySide6.QtWidgets import (QApplication, QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem,
                                QGraphicsView)
 
 from ..cam.paths import PLUNGE_SYMBOL, CamPath, Loop, nearest_snap, project_to_loop, segment_midpoint
@@ -36,6 +37,7 @@ class LoopItem(QGraphicsPathItem):
         self.setAcceptHoverEvents(True)
         self.done = False
         self.hover = False
+        self.outside = False                 # деталь выходит за лист: красный пунктир, траектории на неё не создаются
         self.restyle()
 
     def restyle(self):
@@ -50,6 +52,11 @@ class LoopItem(QGraphicsPathItem):
             pen.setCosmetic(True)
             pen.setWidthF(1.8 if self.hover else 1.2)
             self.setBrush(QBrush(QColor(255, 255, 255, 28 if self.hover else 0)))
+        if self.outside and not self.isSelected():
+            pen = QPen(QColor(255, 70, 70), 0)
+            pen.setCosmetic(True)
+            pen.setWidthF(1.8)
+            pen.setStyle(Qt.DashLine)
         self.setPen(pen)
 
     def shape(self):
@@ -71,6 +78,9 @@ class PathView(QGraphicsView):
     start_picked = Signal(int, float, float)   # номер траектории (в списке), точка на линии контура
     toggle_start = Signal()                    # горячая клавиша G
     path_clicked = Signal(int)
+    parts_moved = Signal(list, float, float)   # номера деталей, сдвиг (мм) в координатах листа
+    nudge = Signal(float, float)               # стрелки: сдвиг выделенных деталей
+    undo_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -98,6 +108,12 @@ class PathView(QGraphicsView):
         self.setMouseTracking(True)
         self._pan = None
         self._fitted = False
+        self.snap_gap = 6.0                    # отступ при привязке: диаметр фрезы
+        self.gap_fn = None                     # функция «текущий отступ» (диаметр выбранной фрезы)
+        self._drag = None
+        self._pitems: dict = {}
+        self._drag_guides = []
+        self._hidden = []
         self.sc.selectionChanged.connect(self._sel)
 
     # ------------------------------------------------------------------ данные
@@ -121,8 +137,11 @@ class PathView(QGraphicsView):
         self.sc.addItem(r)
         self._draw_bodies(loops)
         used = {p.loop.id for p in paths}
+        from ..cam.dragsnap import is_outside, part_boxes
+        out_parts = {k for k, b in part_boxes(loops).items() if is_outside(b, w, h)}
         for l in loops:
             it = LoopItem(l)
+            it.outside = l.part in out_parts
             it.setZValue(5)
             it.done = l.id in used
             it.setVisible(self._vis(l))
@@ -228,6 +247,8 @@ class PathView(QGraphicsView):
         """Вид «как у станка»: горизонтальный — X вправо, Y вверх; вертикальный — лист повёрнут так, что X станка вправо, Y станка вверх."""
         from PySide6.QtGui import QTransform
         if self._rot(getattr(self, "machine", None)):
+            if self.machine is not None and self.machine.rot_cw():
+                return QTransform(0, 1, 1, 0, 0, 0)     # по часовой: ось X листа — вниз, ось Y листа — вправо
             return QTransform(0, -1, -1, 0, 0, 0)       # ось X листа — вверх, ось Y листа — влево
         return QTransform(1, 0, 0, -1, 0, 0)
 
@@ -376,9 +397,24 @@ class PathView(QGraphicsView):
                 self.centerOn(rect.center())
 
     def _draw_paths(self):
+        self._pitems = {}
+        for k, p in enumerate(self.paths):
+            self._draw_one(k, p)
+
+    def redraw_path(self, k: int):
+        """Перерисовать только одну траекторию (например, после установки точки врезания) — без перестройки всего листа."""
+        for it in self._pitems.get(k, []):
+            if it.scene() is self.sc:
+                self.sc.removeItem(it)
+        if 0 <= k < len(self.paths):
+            self._draw_one(k, self.paths[k])
+        self.set_highlight(getattr(self, "hl_ks", []), scroll=False)
+
+    def _draw_one(self, k: int, p):
         col = QColor(95, 140, 170)                                # все траектории — один спокойный серо-голубой
         ink = QColor(28, 30, 36)                                  # стрелки направления — почти чёрные
-        for k, p in enumerate(self.paths):
+        mine = self._pitems[k] = []
+        for _once in (0,):
             q = p.contour()
             if q is None:
                 continue
@@ -395,6 +431,7 @@ class PathView(QGraphicsView):
                 off.setZValue(2)
                 off.setAcceptedMouseButtons(Qt.NoButton)
                 self.sc.addItem(off)
+                mine.append(off)
                 continue
             swath = QGraphicsPathItem(path)                       # пятно контакта фрезы: полоса шириной в диаметр
             pen = QPen(QColor(col.red(), col.green(), col.blue(), 70), p.tool.diameter)
@@ -405,6 +442,7 @@ class PathView(QGraphicsView):
             swath.setZValue(2)
             swath.setAcceptedMouseButtons(Qt.NoButton)
             self.sc.addItem(swath)
+            mine.append(swath)
             line = QGraphicsPathItem(path)                       # ось фрезы
             lp = QPen(col, 0)
             lp.setCosmetic(True)
@@ -413,6 +451,7 @@ class PathView(QGraphicsView):
             line.setZValue(3)
             line.setAcceptedMouseButtons(Qt.NoButton)
             self.sc.addItem(line)
+            mine.append(line)
             # направление реза: треугольные скобки «›» вдоль всей траектории с шагом ~15 мм
             ch = QPainterPath()
             hl = min(4.0, max(2.0, p.tool.diameter * 0.4))
@@ -428,13 +467,15 @@ class PathView(QGraphicsView):
             arrows.setZValue(4)
             arrows.setAcceptedMouseButtons(Qt.NoButton)
             self.sc.addItem(arrows)
+            mine.append(arrows)
             x0, y0 = float(q[0][0]), float(q[0][1])
             rd = max(1.2, p.tool.diameter * 0.2)
             dot = self.sc.addEllipse(x0 - rd, y0 - rd, 2 * rd, 2 * rd, QPen(ink, 0), QBrush(QColor(255, 255, 255)))
             dot.setZValue(4)
             dot.setAcceptedMouseButtons(Qt.NoButton)
+            mine.append(dot)
             if p.start_xy is not None:
-                self._marker(float(p.start_xy[0]), float(p.start_xy[1]), label=f"старт {k + 1}")
+                mine.append(self._marker(float(p.start_xy[0]), float(p.start_xy[1]), label=f"старт {k + 1}"))
             # номер + значок врезания (не масштабируется вместе с видом)
             t = QGraphicsSimpleTextItem(f"{k + 1} {PLUNGE_SYMBOL.get(p.plunge, '')}")
             t.setBrush(QBrush(QColor(20, 20, 20)))
@@ -443,6 +484,7 @@ class PathView(QGraphicsView):
             t.setZValue(6)
             t.setAcceptedMouseButtons(Qt.NoButton)
             self.sc.addItem(t)
+            mine.append(t)
 
     # ------------------------------------------------------------------ мышь
     def wheelEvent(self, e):
@@ -460,7 +502,97 @@ class PathView(QGraphicsView):
             if b is not None:
                 self.start_picked.emit(b[1], b[2], b[3])
             return
+        if self.mode == "select" and e.button() == Qt.LeftButton and not (e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier)):
+            sp = self.mapToScene(e.position().toPoint())
+            part = self._part_at(sp.x(), sp.y())
+            if part is not None:
+                sel_parts = {it.loop.part for it in self.items_by_id.values() if it.isSelected() and it.loop.part >= 0}
+                if part in sel_parts:
+                    parts = sel_parts                       # тянем всё выделенное; выделение не трогаем
+                    keep = True
+                else:
+                    parts = {part}
+                    keep = False
+                    super().mousePressEvent(e)              # обычный клик: выделить то, что под курсором
+                self._drag = {"start": sp, "px": e.position().toPoint(), "parts": parts, "moved": False, "keep": keep}
+                return
         super().mousePressEvent(e)
+
+    def _part_at(self, x: float, y: float):
+        """Деталь под точкой: самый маленький внешний контур, который её содержит."""
+        from ..core.geometry import point_in_poly
+        best = None
+        for l in self.loops.values():
+            if l.kind != "outer" or l.part < 0:
+                continue
+            it = self.items_by_id.get(l.id)
+            if it is not None and not it.isVisible():
+                continue
+            pts = l.pts
+            if x < pts[:, 0].min() or x > pts[:, 0].max() or y < pts[:, 1].min() or y > pts[:, 1].max():
+                continue
+            if point_in_poly((x, y), pts):
+                a = abs(float(np.dot(pts[:, 0], np.roll(pts[:, 1], -1)) - np.dot(pts[:, 1], np.roll(pts[:, 0], -1)))) / 2
+                if best is None or a < best[0]:
+                    best = (a, l.part)
+        return None if best is None else best[1]
+
+    def _scale_px(self) -> float:
+        t = self.transform()
+        return max(1e-9, abs(t.determinant()) ** 0.5)
+
+    def _drag_begin(self):
+        from ..cam.dragsnap import part_boxes, union_box
+        d = self._drag
+        boxes = part_boxes(self.loops.values())
+        d["boxes"] = boxes
+        d["box"] = union_box([boxes[k] for k in d["parts"] if k in boxes]) if any(k in boxes for k in d["parts"]) else None
+        d["others"] = [b for k, b in boxes.items() if k not in d["parts"]]
+        d["items"] = [it for it in self.items_by_id.values() if it.loop.part in d["parts"]]
+        for it in d["items"]:
+            it.setZValue(12)
+        self._hidden = [x for x in self.sc.items() if not isinstance(x, LoopItem) and x.zValue() in (-5, -4, 2, 3, 4, 6, 7)]
+        for x in self._hidden:
+            x.setVisible(False)                              # на время движения — только контуры
+
+    def _clear_guides(self):
+        for g in self._drag_guides:
+            self.sc.removeItem(g)
+        self._drag_guides = []
+
+    def _drag_move(self, sp):
+        from ..cam.dragsnap import snap_move
+        d = self._drag
+        dx, dy = sp.x() - d["start"].x(), sp.y() - d["start"].y()
+        guides = []
+        if d["box"] is not None and not (QApplication.keyboardModifiers() & Qt.AltModifier):     # Alt — без привязки
+            tol = 8.0 / self._scale_px()
+            gap = self.gap_fn() if self.gap_fn else self.snap_gap
+            dx, dy, guides = snap_move(d["box"], d["others"], self.sheet_w, self.sheet_h, gap, dx, dy, tol)
+        d["delta"] = (dx, dy)
+        for it in d["items"]:
+            it.setPos(dx, dy)
+        self._clear_guides()
+        pen = QPen(QColor(255, 170, 40), 0)
+        pen.setCosmetic(True)
+        pen.setStyle(Qt.DashLine)
+        for kind, v in guides:
+            ln = self.sc.addLine(v, -50, v, self.sheet_h + 50, pen) if kind == "v" else self.sc.addLine(-50, v, self.sheet_w + 50, v, pen)
+            ln.setZValue(30)
+            ln.setAcceptedMouseButtons(Qt.NoButton)
+            self._drag_guides.append(ln)
+
+    def _drag_cancel(self):
+        d = self._drag
+        self._drag = None
+        self._clear_guides()
+        if d and d.get("moved"):
+            for it in d.get("items", []):
+                it.setPos(0, 0)
+                it.setZValue(5)
+            for x in self._hidden:
+                x.setVisible(True)
+        self._hidden = []
 
     def _nearest_path_point(self, x: float, y: float):
         best = None
@@ -499,6 +631,21 @@ class PathView(QGraphicsView):
         if e.key() == Qt.Key_G:                       # горячая клавиша: ставить точку врезания
             self.toggle_start.emit()
             return
+        if e.key() == Qt.Key_Escape and self._drag is not None:
+            self._drag_cancel()
+            return
+        if e.key() == Qt.Key_Z and (e.modifiers() & Qt.ControlModifier):
+            self.undo_requested.emit()
+            return
+        if e.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down) and self.mode == "select" and self.selected_ids():
+            st = 10.0 if (e.modifiers() & Qt.ShiftModifier) else 1.0
+            ax = {Qt.Key_Left: (-st, 0.0), Qt.Key_Right: (st, 0.0), Qt.Key_Up: (0.0, st), Qt.Key_Down: (0.0, -st)}[e.key()]
+            sx, sy = ax
+            if self._rot(getattr(self, "machine", None)):          # стрелки — по экрану, лист повёрнут
+                cw = getattr(self.machine, "rot_cw", lambda: False)()
+                sx, sy = (ax[1], ax[0]) if cw else (-ax[1], -ax[0])
+            self.nudge.emit(sx, sy)
+            return
         if e.key() == Qt.Key_Escape and self.mode == "start":
             self.toggle_start.emit()
             return
@@ -513,6 +660,16 @@ class PathView(QGraphicsView):
                     self.ghost = self._marker(b[2], b[3], ghost=True)
                 else:
                     self.ghost.setPos(b[2], b[3])
+        if self._drag is not None:
+            dg = self._drag
+            if not dg["moved"]:
+                if (e.position().toPoint() - dg["px"]).manhattanLength() < 5:
+                    return
+                dg["moved"] = True
+                self._drag_begin()
+                self.setCursor(Qt.ClosedHandCursor)
+            self._drag_move(self.mapToScene(e.position().toPoint()))
+            return
         if self._pan is not None:
             d = e.position().toPoint() - self._pan
             self._pan = e.position().toPoint()
@@ -522,11 +679,40 @@ class PathView(QGraphicsView):
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if self._drag is not None and e.button() == Qt.LeftButton:
+            d = self._drag
+            self._drag = None
+            self.unsetCursor()
+            if not d["keep"]:
+                super().mouseReleaseEvent(e)                 # сцена отпускает «захваченный» элемент (до перестройки сцены!)
+            if d["moved"]:
+                dx, dy = d.get("delta", (0.0, 0.0))
+                self._drag_cancel_visuals(d)
+                if abs(dx) > 1e-9 or abs(dy) > 1e-9:
+                    self.parts_moved.emit(sorted(d["parts"]), float(dx), float(dy))
+            elif d["keep"]:
+                its = [x for x in self.sc.items(d["start"]) if isinstance(x, LoopItem) and x.isVisible()]
+                its.sort(key=lambda x: x.loop.kind == "outer")           # клик без движения по выделенной детали: выделить то, что под курсором
+                if its:
+                    ids = [its[0].loop.id]
+                    if self.select_mode == "part" and its[0].loop.part >= 0:
+                        ids = [k for k, it in self.items_by_id.items() if it.loop.part == its[0].loop.part]
+                    self.select_ids(ids)
+            return
         if e.button() == Qt.MiddleButton:
             self._pan = None
             self.unsetCursor()
             return
         super().mouseReleaseEvent(e)
+
+    def _drag_cancel_visuals(self, d):
+        self._clear_guides()
+        for it in d.get("items", []):
+            it.setPos(0, 0)
+            it.setZValue(5)
+        for x in self._hidden:
+            x.setVisible(True)
+        self._hidden = []
 
     def mouseDoubleClickEvent(self, e):
         self.fit()

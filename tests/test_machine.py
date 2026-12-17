@@ -219,3 +219,27 @@ def test_sheet_rotation_adapts_to_sheet_side():
     assert v.rotated(2800, 2070) and not v.rotated(2070, 2800)
     assert h.rotated(2070, 2800) and not h.rotated(2800, 2070)
     assert v.to_machine_xy(0, 0, 2070, 2800) == (0, 0)
+
+
+def test_portrait_layout_origin_bottom_left():
+    """Раскладка всегда вертикальная, старт слева-снизу: вертикальный стол — слева-снизу, горизонтальный (поворот по часовой) — слева-сверху."""
+    from catnesting.cam.machine import default_machines
+    from catnesting.cam import view3d_math as vm
+    W, H = 2070.0, 2800.0
+    ms = {m.name: m for m in default_machines()}
+    f, k = ms["Filato Optima"], ms["KDT 2710"]
+    assert not f.rotated(W, H) and k.rotated(W, H)
+    x, y = f.to_machine_xy(10, 10, W, H)
+    assert abs(x - 10) < 1e-6 and abs(y - 10) < 1e-6
+    x, y = k.to_machine_xy(10, 10, W, H)               # деталь у левого нижнего угла раскладки
+    assert abs(x - 10) < 1e-6 and abs(y + 10) < 1e-6   # слева-сверху, Y в минус
+    x, y = k.to_machine_xy(10, H - 10, W, H)           # у левого верхнего угла раскладки -> вправо вдоль стола
+    assert x > H - 50 and abs(y + 10) < 1e-6
+    for m in (f, k):                                    # лист целиком внутри поля станка, в 2D и в 3D
+        (x0, y0, x1, y1), _o, _e = m.table_geometry(W, H)
+        assert x0 <= 1e-6 and y0 <= 1e-6 and x1 >= W - 1e-6 and y1 >= H - 1e-6
+        a, b, c, d, e, g = vm.sheet_affine(m, W, H)
+        X0, Y0, X1, Y1 = vm.table_rect(m)
+        for px, py in ((0, 0), (W, 0), (0, H), (W, H)):
+            X, Y = a * px + c * py + e, b * px + d * py + g
+            assert X0 - 1e-6 <= X <= X1 + 1e-6 and Y0 - 1e-6 <= Y <= Y1 + 1e-6

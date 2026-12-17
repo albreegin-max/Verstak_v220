@@ -52,6 +52,11 @@ class Machine:
             return sheet_w > sheet_h
         return sheet_h > sheet_w
 
+    def rot_cw(self) -> bool:
+        """Направление поворота листа: горизонтальный стол — по часовой (вертикальный лист ложится набок, старт слева-сверху),
+        вертикальный — против часовой (для листов, заданных горизонтально)."""
+        return self.orientation == "h"
+
     def sheet_fits(self, sheet_w: float, sheet_h: float) -> bool:
         """Помещается ли лист в рабочее поле станка (в вертикальной ориентации лист повёрнут на 90°)."""
         wr, hr = (sheet_h, sheet_w) if self.rotated(sheet_w, sheet_h) else (sheet_w, sheet_h)
@@ -65,7 +70,10 @@ class Machine:
         Лист кладётся по горизонтальному столу длинной стороной вдоль X; при вертикальной ориентации оси меняются местами
         (поворот на 90° против часовой, как лист лежит на столе Filato)."""
         if self.rotated(sheet_w, sheet_h):
-            x, y, sheet_w, sheet_h = sheet_h - y, x, sheet_h, sheet_w
+            if self.rot_cw():
+                x, y, sheet_w, sheet_h = y, sheet_w - x, sheet_h, sheet_w
+            else:
+                x, y, sheet_w, sheet_h = sheet_h - y, x, sheet_h, sheet_w
         if self.origin in ("br", "tr"):
             x = sheet_w - x
         if self.origin in ("tl", "tr"):
@@ -94,8 +102,12 @@ def _table_geometry(m: "Machine", W: float, H: float):
         org = (Wr if right else 0, Hr if top else 0)
         dx, dy = (-1 if right else 1), (-1 if top else 1)
 
+    cw = v and m.rot_cw()
+
     def back(x, y):
-        return (y, H - x) if v else (x, y)
+        if not v:
+            return (x, y)
+        return (W - y, x) if cw else (y, H - x)
 
     pts = [back(rx0, ry0), back(rx1, ry0), back(rx1, ry1), back(rx0, ry1)]
     xs, ys = [q[0] for q in pts], [q[1] for q in pts]

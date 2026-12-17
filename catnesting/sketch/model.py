@@ -29,6 +29,7 @@ class Entity:
     name: str = ""                 # пользовательское имя объекта
     group: int = 0                 # «объединённый» объект (Corel: Combine) — выбирается целиком
     bz: list = field(default_factory=list)       # kind == "path": узлы с ручками (sketch/path.py)
+    tool: str = ""                 # инструмент паза: "" — обычный, "ball" — шаровая, "v90" — V-фреза с углом
 
     def title(self) -> str:
         if self.name:
@@ -404,6 +405,56 @@ class Sketch:
                 self.entities[self.entities.index(e)] = ne
             out.append(ne)
         return out
+
+    def resize(self, ids, sx: float, sy: float, cx: float, cy: float) -> int:
+        """Масштаб по осям (sx, sy) вокруг точки (cx, cy). Равный масштаб — обычное преобразование; разный — окружности,
+        дуги и кривые превращаются в ломаные (допуск 0.02 мм), потому что иначе форма не сохранится."""
+        ids = set(ids)
+        if not any(e.id in ids for e in self.entities):
+            return 0
+        self.snapshot()
+        n = 0
+        for i, e in enumerate(self.entities):
+            if e.id not in ids:
+                continue
+            if abs(sx - sy) < 1e-12:
+                m = mat_translate(cx, cy) @ np.diag([sx, sx, 1.0]) @ mat_translate(-cx, -cy)
+                ne = e.transformed(m)
+            else:
+                ne = copy.deepcopy(e)
+                if e.kind in ("circle", "arc", "path"):
+                    o = e.outline(0.02)
+                    closed = e.is_closed()
+                    if closed and len(o) > 1 and np.allclose(o[0], o[-1]):
+                        o = o[:-1]
+                    ne.kind, ne.pts, ne.bulges, ne.closed, ne.r, ne.bz = "poly", [tuple(map(float, q)) for q in o], [0.0] * len(o), closed, 0.0, []
+                ne.pts = [(cx + (p[0] - cx) * sx, cy + (p[1] - cy) * sy) for p in ne.pts]
+                if ne.kind == "poly" and any(abs(b) > 1e-12 for b in ne.bulges):
+                    o = e.outline(0.02)                                  # дуги внутри ломаной — тоже в точки
+                    closed = e.closed
+                    if closed and len(o) > 1 and np.allclose(o[0], o[-1]):
+                        o = o[:-1]
+                    ne.pts = [(cx + (float(q[0]) - cx) * sx, cy + (float(q[1]) - cy) * sy) for q in o]
+                    ne.bulges = [0.0] * len(o)
+            ne.id = e.id
+            self.entities[i] = ne
+            n += 1
+        return n
+
+    def add_region(self, loops, layer: str, tool: str = "", group: bool = True) -> list[int]:
+        """Область (контуры; дыры — по часовой) → объекты эскиза, при нескольких контурах — одним объектом."""
+        self.snapshot()
+        ids = []
+        for lp in loops:
+            ne = Entity("poly", layer, [tuple(map(float, p)) for p in lp], [0.0] * len(lp), True, tool=tool)
+            self.add(ne, snap=False)
+            ids.append(ne.id)
+        if group and len(ids) > 1:
+            g = max([e.group for e in self.entities] + [0]) + 1
+            for e in self.entities:
+                if e.id in ids:
+                    e.group = g
+        return ids
 
     def move(self, ids, dx, dy, copy_: bool = False):
         return self.transform(ids, mat_translate(dx, dy), copy_)

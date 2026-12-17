@@ -282,13 +282,15 @@ class CamPath:
     climb: bool = False
     start: int = 0                   # вершина контура детали, с которой начинается врезание (если start_xy не задана)
     plunge: str = "ramp"
-    last_pass: float = 1.0
+    last_pass: float = -1.0          # толщина последнего прохода: -1 — как во фрезе, 0 — выкл.
+    first_pass: float = -1.0         # глубина первого прохода: -1 — как во фрезе, 0 — выкл.
     feed: float = 0.0                # мм/мин; 0 — как у фрезы
     plunge_feed: float = 0.0
     depth_extra: float = -1.0        # доп. глубина; -1 — как у фрезы
     depth_value: float = 0.0         # заданная глубина обработки, мм (0 — насквозь: толщина + доп. глубина)
     start_xy: tuple | None = None    # точка врезания, поставленная вручную на линии контура (координаты листа)
     enabled: bool = True             # выключенная траектория остаётся в списке, но не попадает в программу
+    single_pass: bool = False        # резать в 1 проход на всю глубину (шаг по Z фрезы и чистовой проход не используются)
     allowance: float = 0.0           # припуск, мм: + оставляет материал (фреза дальше от готового контура), − снимает больше; для «вдоль вектора» не действует
 
     def __post_init__(self):
@@ -301,6 +303,14 @@ class CamPath:
     @property
     def extra(self) -> float:
         return self.tool.extra_depth if self.depth_extra < 0 else self.depth_extra
+
+    @property
+    def eff_last(self) -> float:
+        return self.tool.last_pass if self.last_pass < 0 else self.last_pass
+
+    @property
+    def eff_first(self) -> float:
+        return self.tool.first_pass if self.first_pass < 0 else self.first_pass
 
     @property
     def depth(self) -> float:
@@ -326,9 +336,11 @@ class CamPath:
         return CamSettings(tool_diameter=t.diameter, tool_number=t.number, tool_desc=t.name, rpm=t.rpm,
                            feed=self.feed or t.feed, plunge_feed=self.plunge_feed or t.plunge_feed,
                            thickness=self.thickness if through else self.depth_value, overcut=self.extra if through else 0.0,
-                           max_step=t.step_z, last_pass=self.last_pass if self.op == "cut" else 0.0,
+                           max_step=(max(t.step_z, self.depth + 1.0) if self.single_pass else t.step_z),
+                           last_pass=(0.0 if self.single_pass else (self.eff_last if self.op == "cut" else 0.0)),
+                           first_pass=(0.0 if self.single_pass else self.eff_first),
                            clearance=clearance, home_z=home_z, arcs=arcs, climb=self.climb,
-                           ramp=self.plunge in ("ramp", "helix"), ramp_angle=t.ramp_angle)
+                           ramp=self.plunge in ("ramp", "helix"), ramp_angle=t.ramp_angle, ramp_len=t.ramp_len)
 
     def _orient(self, q, transform, ref):
         s = self.real_side
@@ -414,19 +426,31 @@ class CamPath:
         return self.loop.pts[self.start % len(self.loop.pts)]
 
 
-def default_path(loop: Loop, tool: Tool, thickness: float, climb: bool = False, last_pass: float = 1.0,
-                 op: str | None = None, side: str = "auto", depth: float = 0.0, allowance: float = 0.0) -> CamPath:
+def default_path(loop: Loop, tool: Tool, thickness: float, climb: bool = False, last_pass: float = -1.0,
+                 op: str | None = None, side: str = "auto", depth: float = 0.0, allowance: float = 0.0, single_pass: bool = False) -> CamPath:
     """Траектория по умолчанию: сверловка → сверление, паз → выборка, остальное — рез вдоль линии. Глубина — из слоя, если она там задана."""
     if op is None:
         op = {"drill": "drill", "pocket": "pocket"}.get(loop.kind, "cut")
     dv = depth if depth > 0 else (loop.depth if 0 < loop.depth < thickness - 0.01 else 0.0)     # глубина берётся из слоя автоматически
     return CamPath(loop=loop, tool=tool, thickness=thickness, climb=climb, plunge=tool.plunge, last_pass=last_pass,
-                   op=op, side=side, depth_value=dv, allowance=allowance)
+                   op=op, side=side, depth_value=dv, allowance=allowance, single_pass=single_pass)
+
+
+def single_pass_warnings(tool, depth: float) -> list[str]:
+    """Предупреждения для реза в 1 проход: глубина больше рабочей длины фрезы или слишком велика для её диаметра."""
+    w = []
+    if tool.cut_length and depth > tool.cut_length + 1e-6:
+        w.append(f"Глубина {depth:g} мм больше рабочей длины фрезы {tool.cut_length:g} мм — фреза не дорежет.")
+    if tool.diameter > 0 and depth > 3.0 * tool.diameter + 1e-6:
+        w.append(f"Глубина {depth:g} мм больше 3 диаметров фрезы (Ø{tool.diameter:g}): за один проход на такую глубину фреза может сломаться или увести.")
+    return w
 
 
 def path_warnings(p: CamPath) -> list[str]:
     from .tools import tool_warnings
     w = tool_warnings(p.tool, p.tool.diameter, p.thickness)
+    if p.single_pass:
+        w += single_pass_warnings(p.tool, p.depth)
     if p.plunge == "helix":
         w.append("Врезание по спирали пока выполняется как наклон зигзагом.")
     if p.contour() is None:
@@ -606,3 +630,54 @@ def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, s
             groups[-1][1].append(Move("rapid", z=pz))
     th = max((p.thickness for p in paths if p.enabled), default=16.0)
     return post.generate(groups, name, (sheet_w, sheet_h, th)), warns
+
+
+def reorder_paths(lst: list, ks: list, target: int, after: bool):
+    """Переставить траектории с номерами ks так, чтобы они встали перед (или после) траектории target. Порядок выбранных сохраняется.
+    -> (новый список, номера выбранных в нём)."""
+    moved = [lst[k] for k in sorted(set(ks)) if 0 <= k < len(lst)]
+    if not moved or not (0 <= target < len(lst)):
+        return list(lst), sorted(set(ks))
+    tgt = lst[target]
+    if any(tgt is m for m in moved):
+        return list(lst), sorted(set(ks))
+    rest = [p for p in lst if not any(p is m for m in moved)]
+    at = next(i for i, p in enumerate(rest) if p is tgt) + (1 if after else 0)
+    new = rest[:at] + moved + rest[at:]
+    return new, list(range(at, at + len(moved)))
+
+
+SORTS = {
+    "kind": "Сначала сверление, выборки и внутренние, потом внешние контуры",
+    "tool": "По номеру фрезы (меньше смен инструмента)",
+    "small": "Деталь за деталью: от малых к большим (внутри — внутренние, затем внешний)",
+    "part": "Деталь за деталью в порядке, как сейчас (внутри — внутренние, затем внешний)",
+}
+
+
+def _rank(p) -> int:
+    if p.op == "drill":
+        return 0
+    if p.op == "pocket":
+        return 1
+    return 3 if p.real_side == "out" else 2
+
+
+def sort_paths(lst: list, mode: str) -> list:
+    """Быстрая сортировка списка траекторий (устойчивая: порядок внутри одинаковых сохраняется)."""
+    if mode == "kind":
+        return sorted(lst, key=_rank)
+    if mode == "tool":
+        return sorted(lst, key=lambda p: (p.tool.number, _rank(p)))
+    first: dict = {}
+    for p in lst:
+        first.setdefault((p.loop.sheet, p.loop.part), len(first))
+    if mode == "small":
+        area: dict = {}
+        for p in lst:
+            k = (p.loop.sheet, p.loop.part)
+            area[k] = max(area.get(k, 0.0), p.loop.area if p.loop.kind == "outer" else 0.0)
+        return sorted(lst, key=lambda p: (area[(p.loop.sheet, p.loop.part)], first[(p.loop.sheet, p.loop.part)], _rank(p)))
+    if mode == "part":
+        return sorted(lst, key=lambda p: (first[(p.loop.sheet, p.loop.part)], _rank(p)))
+    return list(lst)

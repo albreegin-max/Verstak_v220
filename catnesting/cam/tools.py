@@ -20,6 +20,8 @@ class Tool:
     kind: str = "straight"                  # KINDS
     diameter: float = 8.0
     cut_length: float = 25.0                # рабочая длина, мм
+    first_pass: float = 0.0                 # глубина первого прохода, мм (0 — выкл.); в траектории можно переопределить
+    last_pass: float = 1.0                  # толщина последнего (чистового) прохода, мм (0 — выкл.)
     step_z: float = 10.0                    # глубина за один проход
     step_over: float = 6.0                  # шаг при выборке площади, мм
     extra_depth: float = 0.2                # заглубление ниже материала (16 → 16.2)
@@ -30,6 +32,7 @@ class Tool:
     plunge_feed: float = 12000.0            # мм/мин
     plunge: str = "ramp"                    # PLUNGE
     ramp_angle: float = 60.0
+    ramp_len: float = 10.0                  # длина наклонного входа вдоль контура, мм (малые контуры — спираль)
     clockwise: bool = False                 # направление вращения/обхода: False — против часовой (встречное)
     materials: list = field(default_factory=lambda: ["ЛДСП", "МДФ", "Фанера"])   # группы материалов для авто/полуавто
 

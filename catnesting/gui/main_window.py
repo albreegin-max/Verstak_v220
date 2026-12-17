@@ -456,7 +456,7 @@ class MainWindow(QMainWindow):
         self.sp_gap.setValue(m.gap)
         self.sp_tool.setValue(m.tool_diameter)
         self.cb_tex.setCurrentIndex(1 if m.texture_vertical else 0)
-        self.cb_origin.setCurrentIndex(max(0, self.cb_origin.findData(getattr(m, "origin", "tl"))))
+        self.cb_origin.setCurrentIndex(max(0, self.cb_origin.findData(getattr(m, "origin", "bl"))))
         self._loading_panel = False
 
     def _panel_changed(self, *_a):
@@ -471,7 +471,7 @@ class MainWindow(QMainWindow):
         m.tool_diameter = self.sp_tool.value()
         m.thickness = self.sp_thick.value()
         m.texture_vertical = self.cb_tex.currentIndex() == 1
-        m.origin = self.cb_origin.currentData() or "tl"
+        m.origin = self.cb_origin.currentData() or "bl"
         self._save_library()
 
     def _on_curmat(self, _i=0):
@@ -1865,6 +1865,12 @@ class MainWindow(QMainWindow):
         self.refresh_all()
 
     # ------------------------------------------------------------ проект (.catn)
+    def _cam_state(self):
+        try:
+            return self.cam_tab.export_state()
+        except Exception:  # noqa: BLE001
+            return None                                     # ошибка состояния ЧПУ не должна ломать сохранение проекта
+
     def save_project(self, as_new: bool = False) -> bool:
         from ..projectio import EXT, save_project
         doc = self.docs[self.cur_doc]
@@ -1888,7 +1894,7 @@ class MainWindow(QMainWindow):
             mats = [m for m in self.library.all() if m.name in used]
             save_project(path, self.project, self._settings(), self.mresults or None, dict(self.mvariant),
                          {"simplify": self.sp_simp.value(), "snap": self.sp_snap.value(), "tabs": list(self.tabs),
-                          "tab": self.cur_mat}, __version__, mats)
+                          "tab": self.cur_mat, "cam": self._cam_state()}, __version__, mats)
         except Exception:  # noqa: BLE001
             QMessageBox.critical(self, "Ошибка сохранения проекта", traceback.format_exc())
             return False
@@ -1968,6 +1974,11 @@ class MainWindow(QMainWindow):
         mres = {n: r for n, r in data["mresults"].items() if r}
         if mres:
             self._set_loaded_results(mres, data["mvariants"])
+        if ui.get("cam"):
+            try:
+                self.cam_tab.import_state(ui["cam"])
+            except Exception:  # noqa: BLE001
+                data["warnings"].append("Состояние вкладки ЧПУ не удалось восстановить:\n" + traceback.format_exc(limit=3))
         doc.saved_sig = self._sig()
         self._update_title()
         self._sync_ptabs()
@@ -2911,12 +2922,18 @@ class MainWindow(QMainWindow):
         self.table.blockSignals(False)
 
     def _settings(self) -> SheetSettings:
+        # раскладка ВСЕГДА вертикальная (длинная сторона вверх), старт слева-снизу; поворот под стол — на вкладке ЧПУ
+        sw, sh = self.sp_w.value(), self.sp_h.value()
+        tv = self.cb_tex.currentIndex() == 1
+        if sw > sh:
+            sw, sh = sh, sw
+            tv = not tv                      # текстура идёт вдоль длинной стороны: после поворота листа направление меняется
         return SheetSettings(
-            width=self.sp_w.value(), height=self.sp_h.value(), count=self.sp_count.value(),
+            width=sw, height=sh, count=self.sp_count.value(),
             margin=self.sp_margin.value(), gap=self.sp_gap.value(), tool_diameter=self.sp_tool.value(),
             keep_texture=self.chk_texture.isChecked(), free_rotation=self.chk_free.isChecked(), resolution=ACCURACY[self.cb_acc.currentIndex()][1],
             variants=self.sp_var.value(), workers=self.sp_workers.value(),
-            texture_vertical=self.cb_tex.currentIndex() == 1, origin=self.cb_origin.currentData() or "tl", kit_mode=False, kits=0,
+            texture_vertical=tv, origin=self.cb_origin.currentData() or "bl", kit_mode=False, kits=0,
             cut_mode=self.project.cut_mode, saw_kerf=self.sp_kerf.value(),
             saw_depth=int(self.cb_depth.currentData() or 3), bbox_check=self.chk_bbox.isChecked())
 
