@@ -693,7 +693,7 @@ class MachinePage(QWidget):
         self.lb_sel = QLabel("Выделите контуры кликом или рамкой (слева направо — целиком внутри рамки), выберите фрезу и нажмите «Создать траектории».")
         self.lb_sel.setWordWrap(True)
         mid.addWidget(self.lb_sel)
-        lg = QLabel("Штриховка ╱ — материал детали · без штриховки — сквозное (отверстие, вырез) · клетка — не сквозной паз/сверловка")
+        lg = QLabel("Заливка — материал детали · без заливки — сквозное (отверстие, вырез) · клетка — не сквозной паз/сверловка")
         lg.setStyleSheet("color:#9aa3b0;")
         lg.setWordWrap(True)
         mid.addWidget(lg)
@@ -1656,6 +1656,9 @@ class MachinePage(QWidget):
             if narrow:
                 msg += f" (ширина самого узкого ≈ {min(narrow):.1f} мм; шире ≈ {max(narrow):.1f} мм)"
             msg += "."
+            if narrow and max(narrow) > tool.diameter * 1.1:
+                msg += (f"\n⚠ Часть контуров по размеру шире фрезы, но смещение построить не удалось — вероятно, дефект контура в DXF "
+                        f"(повторяющиеся вершины, самопересечение). Контуры не потеряны: они остались на листе без траектории. Пришлите файл — разберём.")
         n_open = getattr(self.sheet_loops.get(i), "skipped_open", 0)
         if n_open:
             msg += f" Незамкнутых линий (пазы) пропущено: {n_open}."

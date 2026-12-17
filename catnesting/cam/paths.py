@@ -351,7 +351,24 @@ class CamPath:
             q = q[::-1]
         return q
 
+    def _ckey(self):
+        pts = self.loop.pts
+        return (len(pts), float(pts[0][0]), float(pts[0][1]), float(pts[:, 0].sum()), float(pts[:, 1].sum()), self.op, self.side, self.climb,
+                self.start, None if self.start_xy is None else (float(self.start_xy[0]), float(self.start_xy[1])), self.tool.diameter,
+                self.tool.step_over, self.allowance, self.depth_value > 0)
+
     def contours(self, transform=None) -> list:
+        """Список замкнутых траекторий оси фрезы (результат запоминается: пересчёт только при смене параметров)."""
+        if transform is not None:
+            return self._contours(transform)
+        key = self._ckey()
+        c = self.__dict__.get("_cc")
+        if c is None or c[0] != key:
+            c = (key, self._contours(None))
+            self.__dict__["_cc"] = c
+        return [q.copy() for q in c[1]]
+
+    def _contours(self, transform=None) -> list:
         """Список замкнутых траекторий оси фрезы. cut: одна; pocket: от края к центру; drill: кольцо или пусто (сверление по центру)."""
         pts = self.loop.pts
         s = self.real_side

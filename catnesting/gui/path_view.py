@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (QApplication, QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem,
                                QGraphicsView)
@@ -90,6 +90,12 @@ class PathView(QGraphicsView):
         self._expanding = False
         self.setScene(self.sc)
         self.setRenderHint(QPainter.Antialiasing)
+        self.setViewportUpdateMode(QGraphicsView.MinimalViewportUpdate)
+        self.setOptimizationFlags(QGraphicsView.DontSavePainterState | QGraphicsView.DontAdjustForAntialiasing)
+        self.setCacheMode(QGraphicsView.CacheBackground)
+        self._aa_timer = QTimer(self)                 # на время зума/сдвига сглаживание выключается — картинка не дёргается
+        self._aa_timer.setSingleShot(True)
+        self._aa_timer.timeout.connect(lambda: self.setRenderHint(QPainter.Antialiasing, True))
         self.setDragMode(QGraphicsView.RubberBandDrag)
         self.setRubberBandSelectionMode(Qt.ContainsItemShape)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
@@ -230,7 +236,7 @@ class PathView(QGraphicsView):
             else:
                 blind.addPath(_poly_path(l.pts))
         it = QGraphicsPathItem(body)
-        it.setBrush(QBrush(QColor(196, 120, 70, 150), Qt.BDiagPattern))
+        it.setBrush(QBrush(QColor(196, 120, 70, 70)))             # плоская заливка: штриховка тормозила зум
         it.setPen(QPen(Qt.NoPen))
         it.setZValue(-5)
         self.sc.addItem(it)
@@ -426,10 +432,11 @@ class PathView(QGraphicsView):
         ink = QColor(28, 30, 36)                                  # стрелки направления — почти чёрные
         mine = self._pitems[k] = []
         for _once in (0,):
-            q = p.contour()
+            rings = p.contours()
+            q = rings[0] if rings else p.contour()
             if q is None:
                 continue
-            rings = p.contours() or [q]
+            rings = rings or [q]
             path = QPainterPath()
             for r in rings:
                 path.addPath(_poly_path(r))
@@ -444,16 +451,6 @@ class PathView(QGraphicsView):
                 self.sc.addItem(off)
                 mine.append(off)
                 continue
-            swath = QGraphicsPathItem(path)                       # пятно контакта фрезы: полоса шириной в диаметр
-            pen = QPen(QColor(col.red(), col.green(), col.blue(), 70), p.tool.diameter)
-            pen.setJoinStyle(Qt.RoundJoin)
-            pen.setCapStyle(Qt.RoundCap)
-            swath.setPen(pen)
-            swath.setBrush(Qt.NoBrush)
-            swath.setZValue(2)
-            swath.setAcceptedMouseButtons(Qt.NoButton)
-            self.sc.addItem(swath)
-            mine.append(swath)
             line = QGraphicsPathItem(path)                       # ось фрезы
             lp = QPen(col, 0)
             lp.setCosmetic(True)
@@ -498,8 +495,13 @@ class PathView(QGraphicsView):
             mine.append(t)
 
     # ------------------------------------------------------------------ мышь
+    def _fast_draw(self):
+        self.setRenderHint(QPainter.Antialiasing, False)
+        self._aa_timer.start(180)
+
     def wheelEvent(self, e):
         f = 1.18 if e.angleDelta().y() > 0 else 1 / 1.18
+        self._fast_draw()
         self.scale(f, f)
 
     def mousePressEvent(self, e):
@@ -684,6 +686,7 @@ class PathView(QGraphicsView):
         if self._pan is not None:
             d = e.position().toPoint() - self._pan
             self._pan = e.position().toPoint()
+            self._fast_draw()
             self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - d.x())
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - d.y())
             return

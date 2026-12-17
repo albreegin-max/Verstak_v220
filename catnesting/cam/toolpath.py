@@ -57,7 +57,7 @@ def loop_points(segs, tol: float) -> np.ndarray:
     return p[keep]
 
 
-def clean_polygon(p: np.ndarray, tol: float = 1e-6) -> np.ndarray:
+def clean_polygon(p: np.ndarray, tol: float = 5e-3) -> np.ndarray:
     """Убирает повторные вершины, «шипы» (линия туда-обратно) и вершины на одной прямой — из Базис/DXF они приходят
     часто, а смещение контура на них ломается (деление на ноль, ложное «фреза не помещается»)."""
     p = np.asarray(p, float)
