@@ -50,15 +50,15 @@ def test_single_pass_one_level_and_warnings():
     t = Tool(name="F", diameter=6.0, step_z=4.0, cut_length=25.0)
     p = default_path(Loop(0, 0, "outer", q, part=0), t, 16.0, single_pass=True)
     mv = contour_moves([(c, True) for c in p.contours()], p.cam_settings(arcs=False, home_z=50, clearance=5))
-    zs = sorted({round(m.z, 3) for m in mv if m.kind == "feed" and m.z is not None})
-    # В координатах Z при рамповом врезании допустимы промежуточные значения.
-    # Число уровней резания проверяем по плану проходов, а не по точкам рампы.
-    from catnesting.cam.toolpath import passes
-    cs_single = p.cam_settings(arcs=False, home_z=50, clearance=5)
-    assert min(zs) == -16.2                                  # рампа дошла до полной глубины
-    assert passes(cs_single.thickness + cs_single.overcut,
-                  cs_single.max_step, cs_single.last_pass,
-                  cs_single.first_pass) == [-16.2]           # один проход по Z
+    from collections import Counter
+    z, cnt = None, Counter()
+    for m in mv:                                                          # z модальный: считаем, на какой глубине выполняется каждый рез по XY
+        if m.z is not None:
+            z = m.z
+        if m.kind == "feed" and m.x is not None and z is not None and z < 0:
+            cnt[round(z, 3)] += 1
+    levels = [zz for zz, n in cnt.items() if n >= 3]                      # вход наклоном — единичные точки, сам рез — много
+    assert min(cnt) == -16.2 and levels == [-16.2]                        # один уровень реза на всю глубину
     p2 = default_path(Loop(0, 0, "outer", q, part=0), t, 16.0)
     mv2 = contour_moves([(c, True) for c in p2.contours()], p2.cam_settings(arcs=False, home_z=50, clearance=5))
     assert sorted({round(m.z, 2) for m in mv2 if m.kind == "feed" and m.z is not None})[:4] != [-16.2]
