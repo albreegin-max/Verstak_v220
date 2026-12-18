@@ -224,6 +224,13 @@ def loop_area(P: np.ndarray) -> float:
 
 # ---------------------------------------------------------------- построение
 
+def _put(res, base_lvl, steps, poly, thickness):
+    for dz, rr in steps:
+        lv = round(base_lvl + dz, 1)
+        if lv < thickness - 0.05 or len(steps) == 1:
+            res.setdefault(lv, []).append((poly, rr))
+
+
 def _levels_of(paths, thickness):
     """{уровень дна: [ломаные оси фрезы с радиусом]} по рабочим ходам на конечной глубине каждой траектории."""
     res: dict = {}
@@ -235,8 +242,9 @@ def _levels_of(paths, thickness):
         if not zs:
             continue
         zmin = min(zs)
-        lvl = round(max(thickness + zmin, 0.0), 1)
+        base_lvl = max(thickness + zmin, 0.0)
         r = p.tool.diameter / 2.0
+        steps = p.tool.profile_steps(8) if p.tool.is_profile else [(0.0, r)]     # фасонная: ступени профиля на разной высоте
         x = y = 0.0
         z = 50.0
         poly = []
@@ -249,11 +257,11 @@ def _levels_of(paths, thickness):
                     poly.append((nx, ny))
                 else:
                     if len(poly) >= 1:
-                        res.setdefault(lvl, []).append((np.array(poly), r))
+                        _put(res, base_lvl, steps, np.array(poly), thickness)
                     poly = [(x, y), (nx, ny)]
             x, y, z = nx, ny, nz
         if poly:
-            res.setdefault(lvl, []).append((np.array(poly), r))
+            _put(res, base_lvl, steps, np.array(poly), thickness)
     return res
 
 

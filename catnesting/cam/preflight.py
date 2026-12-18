@@ -48,8 +48,11 @@ def check(paths: list, machine=None, W: float = 0.0, H: float = 0.0, outside_par
             add("Доп. глубина 0 — деталь может не прорезаться насквозь.")
         if p.depth_value <= 0 and p.extra > 2:
             add(f"Доп. глубина {p.extra:g} мм велика — риск порезать подложку.")
-        if p.tool.cut_length + 1e-6 < d:
-            add(f"Режущая часть фрезы {p.tool.cut_length:g} мм короче глубины {d:g} мм.")
+        cl = p.tool.cut_len_calc if p.tool.is_profile else p.tool.cut_length
+        if cl + 1e-6 < d:
+            add(f"Режущая часть фрезы {cl:g} мм короче глубины {d:g} мм.")
+        if p.tool.is_profile and p.depth_value <= 0:
+            add("Фасонная фреза режет на полную толщину плиты — задайте глубину траектории (фаска, профиль).")
         hz = float(getattr(machine, "home_z", 0) or 0) if machine is not None else 0.0
         if hz > 0 and p.thickness >= hz:
             add(f"Толщина {p.thickness:g} мм не меньше безопасной высоты Z {hz:g} мм — фреза будет ездить по материалу. Увеличьте безопасную высоту в «Станки…».")

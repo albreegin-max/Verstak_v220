@@ -18,9 +18,9 @@ class Sim:
     thickness: float
 
 
-def _stamp(h: np.ndarray, s: float, thick: float, x0, y0, x1, y1, z0, z1, r) -> None:
+def _stamp(h: np.ndarray, s: float, thick: float, x0, y0, x1, y1, z0, z1, r, dz: float = 0.0, prof=None) -> None:
     """Капсула (фреза радиуса r, идущая из точки 0 в точку 1 с наклоном по z) срезает материал до высоты кончика."""
-    if min(z0, z1) >= -1e-6:
+    if min(z0, z1) + dz >= -1e-6:
         return                                                          # фреза над плитой
     H, W = h.shape
     ix0 = max(0, int((min(x0, x1) - r) * s) - 1)
@@ -36,12 +36,14 @@ def _stamp(h: np.ndarray, s: float, thick: float, x0, y0, x1, y1, z0, z1, r) -> 
     L2 = dx * dx + dy * dy
     t = np.clip(((X - x0) * dx + (Y - y0) * dy) / L2, 0.0, 1.0) if L2 > 1e-12 else np.zeros_like(X)
     d2 = (X - (x0 + t * dx)) ** 2 + (Y - (y0 + t * dy)) ** 2
-    lvl = np.maximum(thick + (z0 + (z1 - z0) * t), 0.0) if L2 > 1e-12 else np.full_like(X, max(thick + min(z0, z1), 0.0))
+    lvl = np.maximum(thick + dz + (z0 + (z1 - z0) * t), 0.0) if L2 > 1e-12 else np.full_like(X, max(thick + dz + min(z0, z1), 0.0))
     sub = h[iy0:iy1, ix0:ix1]
+    if prof is not None:                                                # фасонная: высота материала растёт по профилю фрезы
+        lvl = lvl + prof(np.sqrt(d2))
     np.minimum(sub, np.where(d2 <= r * r, lvl, np.inf), out=sub)
 
 
-def _walk(h, s, thick, moves, r, chunk=25.0):
+def _walk(h, s, thick, moves, r, chunk=25.0, prof=None):
     x = y = 0.0
     z = 50.0
     for m in moves:
@@ -54,7 +56,7 @@ def _walk(h, s, thick, moves, r, chunk=25.0):
             for k in range(n):
                 a, b = k / n, (k + 1) / n
                 _stamp(h, s, thick, x + (nx - x) * a, y + (ny - y) * a, x + (nx - x) * b, y + (ny - y) * b,
-                       z + (nz - z) * a, z + (nz - z) * b, r)
+                       z + (nz - z) * a, z + (nz - z) * b, r, 0.0, prof)
         x, y, z = nx, ny, nz
 
 
@@ -75,7 +77,7 @@ def simulate(width: float, height: float, thickness: float, paths: list, max_px:
     h = np.full((max(1, int(height * s)), max(1, int(width * s))), float(thickness), np.float32)
     ps = [p for p in paths if p.enabled]
     for k, p in enumerate(ps):
-        _walk(h, s, thickness, path_moves(p), p.tool.diameter / 2.0)
+        _walk(h, s, thickness, path_moves(p), p.tool.diameter / 2.0, prof=p.tool.profile_h if p.tool.is_profile else None)
         if progress:
             progress(k + 1, len(ps))
     return Sim(h, s, float(width), float(height), float(thickness))

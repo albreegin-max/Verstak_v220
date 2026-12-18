@@ -36,6 +36,6 @@ def test_machine_filter_and_kinds(tmp_path):
 def test_groups(tmp_path, monkeypatch):
     from catnesting.cam import tools as T
     monkeypatch.setattr(T, "groups_path", lambda: str(tmp_path / "g.json"))
-    assert T.load_groups([Tool(group="Спиральные")]) == ["Спиральные"]
+    assert T.load_groups([Tool(group="Спиральные")]) == ["Спиральные", "Фасонные"]
     T.save_groups(["А", "Б"])
-    assert T.load_groups([Tool(group="В")]) == ["А", "Б", "В"]
+    assert T.load_groups([Tool(group="В")]) == ["А", "Б", "В", "Фасонные"]

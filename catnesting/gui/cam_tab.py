@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QTreeWidget, QAbstractItemView, QButtonGroup, QCh
                                QRadioButton, QScrollArea, QHeaderView, QSpinBox, QTabBar, QVBoxLayout, QWidget)
 
 from ..cam.machine import ORIENT, ORIGINS, Z_REFS, load_machines
-from ..cam.tools import KINDS, MAT_GROUPS, PLUNGE, READY_KINDS, Tool, load_groups, load_tools, save_groups, save_tools
+from ..cam.tools import KINDS, MAT_GROUPS, PLUNGE, PROFILE_KINDS, READY_KINDS, Tool, load_groups, load_tools, save_groups, save_tools
 from ..cam.preflight import check as preflight_check, format_issues, problem_set
 from ..cam.paths import ORDERS, detach_part, OPS, order_loops, PLUNGE_NAME, PLUNGE_SYMBOL, SIDES, CamPath, default_path, extract_loops, path_warnings, paths_program, sheet_signature
 from .path_view import PathView
@@ -31,6 +31,18 @@ def kind_pixmap(kind: str, size: int = 56) -> QPixmap:
     p.setBrush(steel)
     p.drawRect(QRectF(21 * k, 2 * k, 14 * k, 18 * k))                    # хвостовик
     body = QRectF(18 * k, 20 * k, 20 * k, 32 * k)
+    if kind in PROFILE_KINDS:
+        gold = QColor(214, 170, 60)
+        p.setBrush(gold)
+        if kind == "v_bit":
+            pts = [(14, 20), (42, 20), (28, 52)]
+        elif kind == "ball":
+            pts = [(18, 20), (38, 20), (38, 36), (35, 45), (28, 50), (21, 45), (18, 36)]
+        else:                                                           # фасонная с дугой: пояс и вогнутая «юбка» над направляющей
+            pts = [(14, 20), (42, 20), (42, 30), (38, 38), (33, 41), (31, 52), (25, 52), (23, 41), (18, 38), (14, 30)]
+        p.drawPolygon(QPolygonF([QPointF(x * k, y * k) for x, y in pts]))
+        p.end()
+        return pm
     if kind in ("profile", "combo", "custom"):
         p.setBrush(QColor(110, 118, 130))
         if kind == "profile":
@@ -199,6 +211,21 @@ class ToolDialog(QDialog):
                               "чем меньше угол, тем длиннее путь на каждую глубину. На малых контурах (отверстия) вход идёт спиралью.")
         self.ramp_len = _d(1, 500, getattr(t, "ramp_len", 10.0), 0, " мм")
         self.ramp_len.setToolTip("Длина участка контура, вдоль которого фреза входит зигзагом (вперёд-назад).")
+        self.angle_v = _d(1, 179, t.angle, 1, " °")
+        self.angle_v.setToolTip("Полный угол при вершине V-образной фрезы (90° — классическая фаска 45° с каждой стороны).")
+        self.arc_r = _d(0.1, 100, t.arc_r, 2)
+        self.inner_d = _d(0.1, 100, t.inner_d, 2)
+        self.inner_d.setToolTip("Диаметр направляющей части у кончика фасонной фрезы.")
+        self.rel = _d(-100, 100, t.rel_offset, 2, " мм", 0.1)
+        self.rel.setToolTip("Относительное смещение оси фрезы от кромки детали по горизонтали. Ось = радиус (D/2) + смещение + припуск траектории.\n"
+                            "Например, у фрезы D22 с концевиком 7,8 мм смещение −7,8 ставит концевик ровно на кромку — припуск каждый раз вводить не нужно.")
+        self.rel_inner = QCheckBox("считать от внутреннего диаметра")
+        self.rel_inner.setChecked(bool(t.rel_inner))
+        self.lb_fin = QLabel()
+        self.lb_calc = QLabel()
+        for w in (self.dia, self.angle_v, self.arc_r, self.inner_d, self.rel):
+            w.valueChanged.connect(self._calc_labels)
+        self.rel_inner.toggled.connect(self._calc_labels)
         self.cw = QComboBox()
         self.cw.addItems(["Встречное", "Попутное"])
         self.cw.setToolTip("Встречное / попутное фрезерование. Это же значение берётся при создании траекторий, если там выбрано «Как в настройках фрезы».\n"
@@ -214,6 +241,13 @@ class ToolDialog(QDialog):
         f.addRow(self.lb_ready)
         f.addRow("Диаметр", self.dia)
         f.addRow("Рабочая длина", self.cutlen)
+        f.addRow("Угол при вершине (A)", self.angle_v)
+        f.addRow("Радиус дуги (R)", self.arc_r)
+        f.addRow("Внутренний диаметр (d)", self.inner_d)
+        f.addRow("Относительное смещение", self.rel)
+        f.addRow("", self.rel_inner)
+        f.addRow("Финишное смещение оси", self.lb_fin)
+        f.addRow("Высота профиля", self.lb_calc)
         f.addRow("Глубина за проход", self.stepz)
         f.addRow("Шаг выборки (площадь)", self.stepover)
         f.addRow("Доп. глубина (16 → 16,2)", self.extra)
@@ -243,10 +277,37 @@ class ToolDialog(QDialog):
         lay.addWidget(bb)
         self._kind_changed()
 
+    def _row_vis(self, w, on: bool):
+        w.setVisible(on)
+        lab = self.layout().itemAt(0).layout().labelForField(w)
+        if lab is not None:
+            lab.setVisible(on)
+
+    def _calc_labels(self, *_):
+        t = self._build_geom()
+        self.lb_fin.setText(f"{t.axis_r:g} мм  (ось от кромки при нулевом припуске)")
+        self.lb_calc.setText(f"{t.cut_len_calc:g} мм")
+
+    def _build_geom(self) -> Tool:
+        return Tool(kind=self.kind.currentData(), diameter=self.dia.value(), angle=self.angle_v.value(), arc_r=self.arc_r.value(),
+                    inner_d=self.inner_d.value(), rel_offset=self.rel.value(), rel_inner=self.rel_inner.isChecked(), cut_length=self.cutlen.value())
+
     def _kind_changed(self, *_):
         k = self.kind.currentData()
         self.pic.setPixmap(kind_pixmap(k, 64))
         self.lb_ready.setVisible(k not in READY_KINDS)
+        prof = k in PROFILE_KINDS
+        self._row_vis(self.cutlen, not prof)
+        self._row_vis(self.angle_v, k == "v_bit")
+        self._row_vis(self.arc_r, k == "roundover")
+        self._row_vis(self.inner_d, k == "roundover")
+        self._row_vis(self.rel, prof)
+        self._row_vis(self.rel_inner, k == "roundover")
+        self._row_vis(self.lb_fin, prof)
+        self._row_vis(self.lb_calc, prof)
+        if prof and self.group.currentText().strip() in ("", "Концевые"):
+            self.group.setCurrentText("Фасонные")
+        self._calc_labels()
 
     def result_tool(self) -> Tool:
         return self._build()
@@ -258,6 +319,10 @@ class ToolDialog(QDialog):
                  number=self.num.value(), rpm=float(self.rpm.value()), feed=self.feed.value() * 1000.0,
                  plunge_feed=self.pfeed.value() * 1000.0, plunge=self.plunge.currentData(), ramp_angle=self.angle.value(), ramp_len=self.ramp_len.value(), first_pass=self.first.value(), last_pass=self.last_t.value(),
                  clockwise=self.cw.currentIndex() == 1, materials=[g for g, c in self.mats.items() if c.isChecked()])
+        t.angle, t.arc_r, t.inner_d = self.angle_v.value(), self.arc_r.value(), self.inner_d.value()
+        t.rel_offset, t.rel_inner = self.rel.value(), self.rel_inner.isChecked()
+        if t.is_profile:
+            t.cut_length = max(t.cut_len_calc, t.cut_length)
         t.machine = self.machine.currentData() or ""
         return t
 
@@ -918,13 +983,18 @@ class MachinePage(QWidget):
                 it = self.lst_tools.item(self.lst_tools.count() - 1)
                 it.setData(Qt.UserRole, self.tools.index(t))
                 it.setIcon(kind_icon(t.kind, 36))
+        if g == "Фасонные":                                       # своя фасонная фреза рисуется во вкладке «Эскиз» — позже
+            it = QListWidgetItem("＋ Создать свою фрезу…  (скоро: профиль из эскиза)")
+            it.setData(Qt.UserRole, -1)
+            it.setFlags(Qt.NoItemFlags)
+            self.lst_tools.addItem(it)
         from ..cam.tools import suggest_tools
         sug = suggest_tools(self.tools, c.get("diameter", 0) or 0, c.get("thickness", 0) or 0, machine=mach)
         self.lb_tool_hint.setText("Подходят под раскладку: " + (", ".join(f"№{t.number}" for t in sug) if sug else "нет подходящих"))
 
     def _selected(self) -> int:
         it = self.lst_tools.currentItem()
-        return int(it.data(Qt.UserRole)) if it is not None else -1
+        return int(it.data(Qt.UserRole)) if it is not None and it.data(Qt.UserRole) is not None else -1
 
     def _groups(self):
         return load_groups(self.tools)
@@ -987,7 +1057,7 @@ class MachinePage(QWidget):
             n += 1
         save_tools(self.tools)
         self.refresh()
-        QMessageBox.information(self, "База ArtCAM", f"Добавлено фрез: {n}. Проверьте тип, рабочую длину и номера — их в файле нет.")
+        QMessageBox.information(self, "База ArtCAM", f"Добавлено фрез: {n}. Проверьте тип, рабочую длину и номера — их в файле нет. Фасонные (V, с дугой, сферические) пока создавайте вручную: угол, R и d из .tdb не читаются.")
 
     def _set_mode(self, k: str):
         self.mode = k

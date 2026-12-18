@@ -417,7 +417,8 @@ class View3D(QWidget):
         sw, sh, thick = float(sw), float(sh), float(thick)
         sig = (machine.to_dict().__repr__() if machine else "", round(sw, 2), round(sh, 2), round(thick, 2),
                tuple((p.loop.id, p.tool.number, p.tool.diameter, p.op, p.depth_value, p.side, p.climb, p.enabled, p.start_xy,
-                      p.thickness, p.plunge, round(float(p.loop.pts[:, 0].sum()), 2)) for p in paths))
+                      p.thickness, p.plunge, round(float(p.loop.pts[:, 0].sum()), 2), p.tool.kind, p.tool.axis_r, p.tool.angle, p.tool.arc_r, p.tool.inner_d,
+                      p.allowance, p.single_pass) for p in paths))
         self._data = (machine, sw, sh, thick, list(paths))
         self._sig = sig
         self.cv.machine, self.cv.sw, self.cv.sh, self.cv.thick = machine, sw, sh, thick

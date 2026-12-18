@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, field, fields
 
 KINDS = {"straight": "Прямая", "spiral_up": "Спиральная позитивная", "spiral_down": "Спиральная негативная",
          "compression": "Компрессионная", "diamond_corn": "Алмазная «кукуруза»",
+         "v_bit": "V-образная", "roundover": "Фасонная с дугой", "ball": "Сферическая",
          "profile": "Фасонная (в разработке)", "combo": "Комбинированная (в разработке)", "custom": "Своя (в разработке)"}
-READY_KINDS = ("straight", "spiral_up", "spiral_down", "compression", "diamond_corn")   # остальные — задел на будущее
+PROFILE_KINDS = ("v_bit", "roundover", "ball")                                           # фасонные: профиль режущей части не прямоугольный
+READY_KINDS = ("straight", "spiral_up", "spiral_down", "compression", "diamond_corn") + PROFILE_KINDS   # остальные — задел на будущее
 PLUNGE = {"direct": "Прямое врезание", "ramp": "Наклоном зигзагом", "helix": "По спирали (для отверстий)"}
 MAT_GROUPS = ["ЛДСП", "МДФ", "Фанера", "ХДФ", "Массив", "Пластик"]
 
@@ -33,8 +36,85 @@ class Tool:
     plunge: str = "ramp"                    # PLUNGE
     ramp_angle: float = 60.0
     ramp_len: float = 10.0                  # длина наклонного входа вдоль контура, мм (малые контуры — спираль)
+    angle: float = 90.0                     # V-образная: полный угол при вершине, °
+    arc_r: float = 6.0                      # фасонная: радиус дуги, мм
+    inner_d: float = 4.0                    # фасонная: внутренний диаметр (направляющая), мм
+    rel_offset: float = 0.0                 # относительное смещение оси от кромки (по горизонтали): ось = D/2 (или d/2) + смещение + припуск
+    rel_inner: bool = False                 # смещение считать от внутреннего диаметра, а не от наружного
     clockwise: bool = False                 # направление вращения/обхода: False — против часовой (встречное)
     materials: list = field(default_factory=lambda: ["ЛДСП", "МДФ", "Фанера"])   # группы материалов для авто/полуавто
+
+    @property
+    def is_profile(self) -> bool:
+        return self.kind in PROFILE_KINDS
+
+    @property
+    def axis_r(self) -> float:
+        """Расстояние от оси фрезы до кромки детали при нулевом припуске. Обычная фреза — радиус; фасонная — база + смещение."""
+        if not self.is_profile:
+            return self.diameter / 2.0
+        base = self.inner_d / 2.0 if (self.kind == "roundover" and self.rel_inner) else self.diameter / 2.0
+        return max(0.0, base + self.rel_offset)
+
+    @property
+    def cut_len_calc(self) -> float:
+        """Рабочая высота профиля (V: от вершины до D; фасонная: R; шар: D/2)."""
+        if self.kind == "v_bit":
+            return (self.diameter / 2.0) / math.tan(math.radians(min(max(self.angle, 1.0), 179.0)) / 2.0)
+        if self.kind == "roundover":
+            return self.arc_r
+        if self.kind == "ball":
+            return self.diameter / 2.0
+        return self.cut_length
+
+    def profile_h(self, rho):
+        """Высота поверхности фрезы над кончиком на расстоянии ρ от оси (numpy, вне радиуса — inf)."""
+        import numpy as np
+        rho = np.asarray(rho, float)
+        R = self.diameter / 2.0
+        if self.kind == "v_bit":
+            h = rho / math.tan(math.radians(min(max(self.angle, 1.0), 179.0)) / 2.0)
+        elif self.kind == "ball":
+            h = R - np.sqrt(np.maximum(R * R - rho * rho, 0.0))
+        elif self.kind == "roundover":
+            r = max(self.arc_r, 0.1)
+            d2 = min(self.inner_d / 2.0, R)
+            h = np.where(rho <= max(R - r, d2), 0.0, np.sqrt(np.maximum(r * r - (R - np.minimum(rho, R)) ** 2, 0.0)))
+        else:
+            h = np.zeros_like(rho)
+        return np.where(rho <= R + 1e-9, h, np.inf)
+
+    def profile_steps(self, n: int = 10) -> list:
+        """Профиль режущей части для симуляции: [(h, ρ)] — «внутри радиуса ρ материал срезан не выше h над кончиком»;
+        h по возрастанию. Обычная фреза — один шаг (0, D/2)."""
+        R = self.diameter / 2.0
+        if not self.is_profile:
+            return [(0.0, R)]
+        out = [(0.0, 0.0)]
+        if self.kind == "ball":
+            for k in range(1, n + 1):
+                th = math.radians(90.0 * k / n)
+                out.append((R * (1 - math.cos(math.radians(90.0 * (k - 1) / n))), R * math.sin(th)))
+            out = out[1:]
+        elif self.kind == "v_bit":
+            t = math.tan(math.radians(min(max(self.angle, 1.0), 179.0)) / 2.0)
+            for k in range(1, n + 1):
+                out.append((R * (k - 1) / n / t, R * k / n))
+            out = out[1:]
+        else:                                                       # roundover: ρ = D/2 − r·cosθ, h = r·sinθ, не уже направляющей
+            r = max(self.arc_r, 0.1)
+            d2 = min(self.inner_d / 2.0, R)
+            pts = [(r * math.sin(math.radians(90.0 * k / n)), R - r * math.cos(math.radians(90.0 * k / n))) for k in range(n + 1)]
+            pts = [(h, max(rho, d2)) for h, rho in pts]
+            out = [(0.0, d2)]
+            for k in range(1, len(pts)):
+                if pts[k][1] > out[-1][1] + 1e-6 or k == len(pts) - 1:
+                    out.append((pts[k - 1][0], pts[k][1]))
+        res, prev = [], None
+        for h, rho in out:
+            if rho > 1e-6:
+                res.append((h, rho))
+        return res or [(0.0, R)]
 
     @property
     def title(self) -> str:
@@ -75,7 +155,10 @@ def load_groups(tools: list[Tool] | None = None) -> list[str]:
     for t in tools or []:
         if t.group and t.group not in g:
             g.append(t.group)
-    return g or ["Концевые"]
+    g = g or ["Концевые"]
+    if "Фасонные" not in g:
+        g.append("Фасонные")
+    return g
 
 
 def save_groups(groups: list[str]):
@@ -122,7 +205,7 @@ def suggest_tools(tools: list[Tool], diameter: float, thickness: float, material
     for t in tools:
         if machine and t.machine and t.machine != machine:
             continue
-        if t.kind not in READY_KINDS:
+        if t.kind not in READY_KINDS or t.is_profile:         # фасонные ставятся вручную и в подбор под раскладку не входят
             continue
         if diameter > 0 and t.diameter > diameter + 1e-6:
             continue
@@ -137,6 +220,8 @@ def suggest_tools(tools: list[Tool], diameter: float, thickness: float, material
 def tool_warnings(t: Tool, diameter: float, thickness: float) -> list[str]:
     """Предупреждения для ручного режима («не тот тип, режущая часть короче — вы уверены?»)."""
     w = []
+    if t.is_profile:                                    # у фасонной глубину и смещение задаёт оператор — проверяется в траектории
+        return w
     if t.cut_length + 1e-6 < thickness + t.extra_depth:
         w.append(f"Режущая часть {t.cut_length:g} мм короче толщины плиты {thickness:g} мм (+{t.extra_depth:g}).")
     if diameter > 0 and t.diameter > diameter + 1e-6:

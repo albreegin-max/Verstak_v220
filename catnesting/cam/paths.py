@@ -354,7 +354,7 @@ class CamPath:
     def _ckey(self):
         pts = self.loop.pts
         return (len(pts), float(pts[0][0]), float(pts[0][1]), float(pts[:, 0].sum()), float(pts[:, 1].sum()), self.op, self.side, self.climb,
-                self.start, None if self.start_xy is None else (float(self.start_xy[0]), float(self.start_xy[1])), self.tool.diameter,
+                self.start, None if self.start_xy is None else (float(self.start_xy[0]), float(self.start_xy[1])), self.tool.diameter, self.tool.axis_r,
                 self.tool.step_over, self.allowance, self.depth_value > 0)
 
     def contours(self, transform=None) -> list:
@@ -372,7 +372,7 @@ class CamPath:
         """Список замкнутых траекторий оси фрезы. cut: одна; pocket: от края к центру; drill: кольцо или пусто (сверление по центру)."""
         pts = self.loop.pts
         s = self.real_side
-        r = max(0.0, self.tool.diameter / 2.0 + (self.allowance if s != "on" else 0.0))
+        r = max(0.0, self.tool.axis_r + (self.allowance if s != "on" else 0.0))
         if self.op == "drill" and self.center_drill:
             return []
         if self.op == "pocket" or (self.op == "drill" and self.depth_value > 0):      # глухое отверстие больше фрезы — выбирается целиком, без «пробки»
