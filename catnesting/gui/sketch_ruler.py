@@ -1,0 +1,78 @@
+"""Линейки в мм по краям холста эскиза (как в CorelDRAW). Только в 2D виде."""
+from __future__ import annotations
+
+import math
+
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtWidgets import QWidget
+
+
+def _nice(step_min: float) -> float:
+    """Ближайший «красивый» шаг (1, 2, 5 × 10^n) не меньше step_min."""
+    e = 10 ** math.floor(math.log10(max(step_min, 1e-9)))
+    for m in (1, 2, 5, 10):
+        if m * e >= step_min:
+            return m * e
+    return 10 * e
+
+
+class Ruler(QWidget):
+    SIZE = 20
+
+    def __init__(self, view, horizontal: bool):
+        super().__init__()
+        self.view = view
+        self.h = horizontal
+        if horizontal:
+            self.setFixedHeight(self.SIZE)
+        else:
+            self.setFixedWidth(self.SIZE)
+        self.cursor_mm = None
+        view.viewChanged.connect(self.update)
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(26, 29, 36))
+        if self.view.mode3d:
+            return
+        v = self.view
+        vp = v.viewport()
+        n = vp.width() if self.h else vp.height()
+        a = v.mapToScene(0, 0)
+        b = v.mapToScene(vp.width(), vp.height())
+        if self.h:
+            lo, hi = sorted((a.x(), b.x()))
+        else:
+            lo, hi = sorted((a.y(), b.y()))
+        px_per_mm = n / max(hi - lo, 1e-9)
+        step = _nice(60 / px_per_mm / 5)          # подписи примерно через 60 px
+        font = p.font()
+        font.setPixelSize(9)
+        p.setFont(font)
+        txt, line = QColor(150, 158, 172), QPen(QColor(110, 118, 132))
+        p.setPen(line)
+        k = math.floor(lo / step)
+        while k * step <= hi:
+            mm = k * step
+            pt = v.mapFromScene(QPointF(mm, 0) if self.h else QPointF(0, mm))
+            pos = pt.x() if self.h else pt.y()
+            major = k % 5 == 0
+            ln = self.SIZE if major else self.SIZE * 0.45
+            p.setPen(line)
+            if self.h:
+                p.drawLine(int(pos), int(self.SIZE - ln), int(pos), self.SIZE)
+            else:
+                p.drawLine(int(self.SIZE - ln), int(pos), self.SIZE, int(pos))
+            if major:
+                p.setPen(txt)
+                label = f"{mm:g}"
+                if self.h:
+                    p.drawText(int(pos) + 3, 9, label)
+                else:
+                    p.save()
+                    p.translate(9, int(pos) - 3)
+                    p.rotate(-90)
+                    p.drawText(0, 0, label)
+                    p.restore()
+            k += 1

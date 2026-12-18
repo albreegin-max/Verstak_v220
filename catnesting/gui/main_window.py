@@ -1679,18 +1679,43 @@ class MainWindow(QMainWindow):
         if errors:
             QMessageBox.warning(self, "Не все файлы загружены", "\n".join(errors[:15]))
 
-    def _sketch_to_layout(self, raw, name: str):
-        """Эскиз -> деталь в списке раскладки (как импортированный файл)."""
+    def _sketch_to_layout(self, raw, name: str, material: str = ""):
+        """Эскиз -> деталь в списке раскладки (как импортированный файл).
+        material — материал, на котором рисовали: листа нет — предлагаем создать; лист уже открыт — спрашиваем, добавить ли в него."""
+        mat = material if material and material in [m.name for m in self.library.all()] else ""
+        use = ""
+        if mat:
+            if mat in self.tabs:
+                r = QMessageBox.question(self, "Эскиз → раскладка", f"Лист «{mat}» уже открыт в раскладке.\n\nДобавить деталь «{name}» в него?\n"
+                                         f"(«Нет» — добавить в текущий лист «{self.cur_mat}».)", QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
+                if r == QMessageBox.Cancel:
+                    return
+                use = mat if r == QMessageBox.Yes else ""
+            else:
+                r = QMessageBox.question(self, "Эскиз → раскладка", f"В раскладке нет листа «{mat}», на котором рисовали «{name}».\n\nСоздать лист и добавить деталь на него?\n"
+                                         f"(«Нет» — добавить в текущий лист «{self.cur_mat}».)", QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
+                if r == QMessageBox.Cancel:
+                    return
+                use = mat if r == QMessageBox.Yes else ""
         try:
             self._sync_options()
             sf_new = self.project.add_raw(raw, None)
-            by = self._material_by_thickness(sf_new)
+            by = 0
+            if use:
+                for g in sf_new.result.groups:
+                    g.material = use
+                if use not in self.tabs:
+                    self.tabs.append(use)
+                self._open_tab(use)
+            else:
+                by = self._material_by_thickness(sf_new)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "Эскиз → раскладка", f"Не удалось добавить деталь: {exc}")
             return
         self.refresh_all()
         self.maintabs.setCurrentIndex(3)
-        self.statusBar().showMessage(f"Эскиз «{name}» добавлен в список деталей." + (" Материал подобран по толщине слоя." if by else ""))
+        self.statusBar().showMessage(f"Эскиз «{name}» добавлен" + (f" на лист «{use}»." if use else " в список деталей.") +
+                                     (" Материал подобран по толщине слоя." if by else ""))
 
     def import_spec(self):
         """Спецификация БАЗИС («Детали для раскроя»): количество, материал, кромка по сторонам — по размерам деталей чертежей."""

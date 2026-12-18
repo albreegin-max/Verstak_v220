@@ -9,15 +9,17 @@ import math
 import os
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSettings, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPainterPath, QPen, QShortcut, QTransform
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-                               QFrame, QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene,
+                               QDockWidget, QFrame, QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene,
                                QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QMessageBox, QPushButton, QToolButton, QTreeWidget, QTreeWidgetItem,
+                               QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QToolButton, QTreeWidget, QTreeWidgetItem,
                                QGridLayout, QSpinBox, QTabWidget, QCheckBox, QRadioButton, QVBoxLayout, QWidget)
 
 from ..core.layers import parse_layer
+from .sketch_props import PropBar
+from .sketch_ruler import Ruler
 from .sketch_icons import icon
 from .node_edit import NodeBar, NodeEditor, tool_cursor, tool_icon
 from ..sketch.dxf import write_dxf
@@ -54,6 +56,8 @@ def _parse_nums(text: str, comma_sep: bool = True):
 class SketchView(QGraphicsView):
     changed = Signal()            # геометрия или выделение изменились
     status = Signal(str)
+    viewChanged = Signal()        # сдвиг/масштаб — для линеек
+    nudge = Signal(int, int, float)   # сдвиг стрелками: ux, uy, множитель шага (Shift ×10, Ctrl ÷10)
 
     def __init__(self, sk: Sketch):
         super().__init__()
@@ -253,6 +257,10 @@ class SketchView(QGraphicsView):
         self._scale = min(vw / r.width(), vh / r.height())
         self._apply_transform(r.center())
         self.rebuild()
+
+    def paintEvent(self, ev):
+        super().paintEvent(ev)
+        self.viewChanged.emit()
 
     def wheelEvent(self, ev):
         k = 1.25 if ev.angleDelta().y() > 0 else 0.8
@@ -558,6 +566,10 @@ class SketchView(QGraphicsView):
         elif k in (Qt.Key_Return, Qt.Key_Enter):
             if self.tool == "poly":
                 self.finish_poly(False)
+        elif k in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down) and self.sel and self.tool != "node":
+            m = ev.modifiers()
+            f = 10.0 if m & Qt.ShiftModifier else (0.1 if m & Qt.ControlModifier else 1.0)
+            self.nudge.emit({Qt.Key_Left: -1, Qt.Key_Right: 1}.get(k, 0), {Qt.Key_Up: 1, Qt.Key_Down: -1}.get(k, 0), f)
         elif k == Qt.Key_Delete:
             if self.sel:
                 self.sk.delete(self.sel)
@@ -850,6 +862,12 @@ class SketchTab(QWidget):
             top.addWidget(ibtn(name, fn, tip))
             if name == "fit":
                 top.addWidget(self.btn3d)
+        b_dk = QPushButton("Панели по умолчанию")
+        b_dk.setToolTip("Вернуть панели «Свойства», «Инструменты», «Слои и объекты», «Ввод» на места.\nПанели можно тянуть за заголовок и отрывать от окна.")
+        b_dk.setFocusPolicy(Qt.NoFocus)
+        b_dk.clicked.connect(lambda: self.restore_docks(True))
+        top.addSpacing(10)
+        top.addWidget(b_dk)
         top.addStretch(1)
         b_con = QPushButton("В конструктор →")
         b_con.setToolTip("Отправить деталь в Конструктор (раздел в разработке)")
@@ -863,8 +881,13 @@ class SketchTab(QWidget):
         top.addWidget(b_con)
         top.addWidget(b_lay)
         root.addLayout(top)
+        self.props = PropBar(self)
+        # всё остальное — плавающие панели вокруг холста (как в CorelDRAW): тянутся за заголовок, можно оторвать
+        self.mw = QMainWindow()
+        self.mw.setWindowFlags(Qt.Widget)
+        self.mw.setDockOptions(QMainWindow.AllowNestedDocks | QMainWindow.AllowTabbedDocks | QMainWindow.AnimatedDocks)
+        root.addWidget(self.mw, 1)
         # ---------------- центр: слева инструменты, холст, справа слои и дерево
-        mid = QHBoxLayout()
         left = QVBoxLayout()
         left.setSpacing(3)
         self.tool_btns: dict[str, QToolButton] = {}
@@ -935,18 +958,32 @@ class SketchTab(QWidget):
         self.sp_slot.valueChanged.connect(lambda v: setattr(self.view, "slot_w", float(v)))
         left.addWidget(self.sp_slot)
         left.addStretch(1)
-        mid.addLayout(left)
-        centre = QVBoxLayout()
+        centre = QGridLayout()
+        centre.setSpacing(0)
+        centre.setContentsMargins(0, 0, 0, 0)
         self.node_bar = NodeBar(self.view.ne)
         self.node_bar.setVisible(False)
-        centre.addWidget(self.node_bar)
-        centre.addWidget(self.view, 1)
-        mid.addLayout(centre, 1)
+        self.ruler_h = Ruler(self.view, True)
+        self.ruler_v = Ruler(self.view, False)
+        self.corner = QLabel("мм")
+        self.corner.setAlignment(Qt.AlignCenter)
+        self.corner.setFixedSize(Ruler.SIZE, Ruler.SIZE)
+        self.corner.setStyleSheet("font-size:9px;color:#8a93a3;background:#1a1d24;")
+        centre.addWidget(self.node_bar, 0, 0, 1, 2)
+        centre.addWidget(self.corner, 1, 0)
+        centre.addWidget(self.ruler_h, 1, 1)
+        centre.addWidget(self.ruler_v, 2, 0)
+        centre.addWidget(self.view, 2, 1)
+        centre.setRowStretch(2, 1)
+        centre.setColumnStretch(1, 1)
+        cw = QWidget()
+        cw.setLayout(centre)
+        self.mw.setCentralWidget(cw)
         side = QVBoxLayout()
         side.addWidget(QLabel("<b>Слои</b> (галочка — показать; клик — рабочий слой)"))
         self.lst = QListWidget()
         self.lst.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.lst.setMinimumWidth(300)
+        self.lst.setMinimumWidth(200)
         self.lst.setMaximumHeight(190)
         self.lst.itemChanged.connect(self._layer_vis)
         self.lst.currentRowChanged.connect(self._layer_pick)
@@ -971,34 +1008,54 @@ class SketchTab(QWidget):
         self.lb_info = QLabel("")
         self.lb_info.setWordWrap(True)
         side.addWidget(self.lb_info)
-        mid.addLayout(side)
-        root.addLayout(mid, 1)
-        # ---------------- низ: материал, ввод, статус
-        mat = QHBoxLayout()
-        mat.addWidget(QLabel("Материал:"))
+        # ---------------- низ: материал и ввод в одной строке, ниже статус
+        low = QHBoxLayout()
+        low.addWidget(QLabel("Материал:"))
         self.cb_mat = QComboBox()
         self.cb_mat.setMinimumWidth(240)
         self.cb_mat.setToolTip("При смене материала проверяются слои: глухие отверстия и пазы могут стать сквозными и наоборот")
-        mat.addWidget(self.cb_mat)
+        low.addWidget(self.cb_mat)
         self.lb_th = QLabel("")
-        mat.addWidget(self.lb_th)
-        mat.addStretch(1)
-        root.addLayout(mat)
-        low = QHBoxLayout()
+        low.addWidget(self.lb_th)
+        low.addSpacing(12)
         low.addWidget(QLabel("Ввод:"))
         self.ed = QLineEdit()
         self.ed.setPlaceholderText("цифры + Enter: длина · «ширина высота» · радиус · «dx dy» (разделитель — пробел, ; или запятая; дробные — точка)")
         self.ed.returnPressed.connect(self._enter)
         low.addWidget(self.ed, 1)
-        root.addLayout(low)
         self.lb_status = QLabel("Пустой эскиз. Колесо — масштаб, Alt+ЛКМ или СКМ — сдвиг. Начало координат — в центре поля.")
-        root.addWidget(self.lb_status)
+        bot = QWidget()
+        bl = QVBoxLayout(bot)
+        bl.setContentsMargins(4, 2, 4, 2)
+        bl.addLayout(low)
+        bl.addWidget(self.lb_status)
+        # ---------------- док-панели
+        def dock(title, name, widget, area, allowed=Qt.AllDockWidgetAreas):
+            d = QDockWidget(title)
+            d.setObjectName(name)
+            d.setWidget(widget)
+            d.setAllowedAreas(allowed)
+            d.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+            self.mw.addDockWidget(area, d)
+            return d
+        lw = QWidget()
+        lw.setLayout(left)
+        sw = QWidget()
+        sw.setLayout(side)
+        sw.setMinimumWidth(240)
+        self.dk_props = dock("Свойства", "dk_props", self.props, Qt.TopDockWidgetArea)
+        self.dk_tools = dock("Инструменты", "dk_tools", lw, Qt.LeftDockWidgetArea)
+        self.dk_side = dock("Слои и объекты", "dk_side", sw, Qt.RightDockWidgetArea)
+        self.dk_bot = dock("Ввод и статус", "dk_bot", bot, Qt.BottomDockWidgetArea)
+        self._dock_default = self.mw.saveState()
         self._fill_materials()
         self.cb_mat.activated.connect(self._material_changed)
         self.view.changed.connect(self._refresh_ui)
+        self.view.nudge.connect(self.props.nudge)
         self.view.status.connect(self.lb_status.setText)
         for seq, fn in (("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo), ("Ctrl+Shift+Z", self._redo)):
             QShortcut(QKeySequence(seq), self, activated=fn)
+        self.restore_docks()
         self._refresh_ui()
 
     def showEvent(self, ev):
@@ -1007,6 +1064,31 @@ class SketchTab(QWidget):
             self._fitted = True
             self.view.fit()
         self._fill_materials(keep=True)
+
+    def _dock_settings(self):
+        return QSettings("Verstak", "sketch_panels")
+
+    def hideEvent(self, ev):
+        try:
+            self._dock_settings().setValue("state", self.mw.saveState())
+        except Exception:
+            pass
+        super().hideEvent(ev)
+
+    def restore_docks(self, default: bool = False):
+        """Вернуть панели на места (default) или восстановить запомненные."""
+        try:
+            if default:
+                self.mw.restoreState(self._dock_default)
+                for d in (self.dk_props, self.dk_tools, self.dk_side, self.dk_bot):
+                    d.setFloating(False)
+                    d.show()
+            else:
+                st = self._dock_settings().value("state")
+                if st:
+                    self.mw.restoreState(st)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ инструменты и действия
     def _tool(self, k: str):
@@ -1211,7 +1293,7 @@ class SketchTab(QWidget):
         if bad and QMessageBox.question(self, "В раскрой", "\n".join(bad) + "\n\nВсё равно отправить? Разомкнутые контуры в деталь не попадут.") != QMessageBox.Yes:
             return
         if self.to_layout:
-            self.to_layout(self.sk.to_raw(self.sk.name or "Эскиз"), self.sk.name or "Эскиз")
+            self.to_layout(self.sk.to_raw(self.sk.name or "Эскиз"), self.sk.name or "Эскиз", self.current_material())
 
     def _send_constructor(self):
         QMessageBox.information(self, "В конструктор", "Раздел «Конструктор» ещё в разработке. План: деталь из конструктора одним нажатием "
@@ -1276,6 +1358,7 @@ class SketchTab(QWidget):
             self._fill_tree()
             self._info()
             self.node_bar.setVisible(self.view.tool == "node")
+            self.props.refresh()
             b = self.tool_btns.get(self.view.tool)
             if b is not None and not b.isChecked():
                 b.setChecked(True)
