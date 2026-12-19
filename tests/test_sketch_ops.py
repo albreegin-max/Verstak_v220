@@ -40,7 +40,7 @@ def test_resize_and_region():
     sk.resize({c.id}, 2, 2, 0, 0)
     assert abs(sk.get(c.id).r - 20) < 1e-9
     sk.resize({c.id, r.id}, 2, 1, 0, 0)
-    assert sk.get(c.id).kind == "poly" and abs(sk.get(c.id).bbox()[2] - 40) < 0.1
+    assert sk.get(c.id).kind == "path" and len(sk.get(c.id).bz) == 4 and abs(sk.get(c.id).bbox()[2] - 40) < 0.1
     assert abs(sk.get(r.id).bbox()[2] - 20) < 1e-9
     ids = sk.add_region(slot_along([(0, 0), (50, 0)], 8), "NZ_5", tool="v90")
     assert sk.get(ids[0]).tool == "v90" and "NZ_5" in sk.layers
