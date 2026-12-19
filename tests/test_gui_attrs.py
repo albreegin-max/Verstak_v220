@@ -35,5 +35,5 @@ def _check(fname):
 
 
 def test_self_attrs_defined():
-    bad = [x for f in ("cam_tab.py", "sketch_tab.py", "sketch_props.py", "node_edit.py", "sketch_ruler.py", "sketch_panels.py") for x in _check(f)]
+    bad = [x for f in ("cam_tab.py", "sketch_tab.py", "sketch_props.py", "node_edit.py", "sketch_ruler.py", "sketch_panels.py", "profile_editor.py") for x in _check(f)]
     assert not bad, bad

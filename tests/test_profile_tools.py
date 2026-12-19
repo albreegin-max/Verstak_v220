@@ -60,3 +60,13 @@ def test_tool_roundtrip_and_not_suggested():
     old = T.from_dict({"name": "старая", "kind": "straight", "diameter": 6.0})        # старые фрезы без новых полей читаются
     assert old.axis_r == 3.0
     assert t not in suggest_tools([t, old], 0, 16)
+
+
+def test_hole_inside_pocket_wall_stops_at_pocket_floor():
+    """Сквозное отверстие внутри выборки: его стенка идёт от стола до дна выборки, а не до верха плиты."""
+    from catnesting.cam import solid as sm
+    pocket = np.array([[20, 20], [20, 80], [80, 80], [80, 20]], float)
+    hole = np.array([[45, 45], [45, 55], [55, 55], [55, 45]], float)
+    w = sm.level_walls([(0.0, [hole]), (8.0, [pocket])], 16.0)
+    assert np.allclose(w[0][3], 8.0)            # отверстие: до дна выборки
+    assert np.allclose(w[1][3], 16.0)           # выборка: до верха

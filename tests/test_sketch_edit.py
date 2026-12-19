@@ -55,3 +55,15 @@ def test_delete_segment():
     assert len(parts) == 1 and len(parts[0]) == 4
     parts = bz.delete_segment(r.bz, False, 1)
     assert [len(x) for x in parts] == [2, 2]
+
+
+def test_resize_without_snapshot_keeps_history():
+    sk = Sketch()
+    r = sk.add(rect_entity(0, 0, 10, 10))
+    n = len(sk._undo)
+    sk.resize({r.id}, 2.0, 1.0, 0, 0, snap=False)
+    assert len(sk._undo) == n
+    b = sk.get(r.id).bbox()
+    assert abs((b[2] - b[0]) - 20) < 1e-6 and abs((b[3] - b[1]) - 10) < 1e-6
+    sk.resize({r.id}, 0.5, 1.0, 0, 0)
+    assert len(sk._undo) == n + 1
