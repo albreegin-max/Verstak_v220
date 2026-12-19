@@ -137,6 +137,30 @@ def _draw(name: str, p: QPainter):
         p.drawLine(QPointF(12, 14), QPointF(16, 14))
         _dot(p, 12, 14, r=1.6)
         _dot(p, 16, 14, r=1.6)
+    elif name == "measure":                      # жёлтая рулетка (строительная): корпус, катушка и выдвинутая лента с делениями
+        Y = QColor(255, 205, 40)
+        D = QColor(60, 48, 10)
+        p.setPen(QPen(D, 1.2))
+        p.setBrush(QBrush(Y))
+        p.drawRoundedRect(QRectF(3.5, 6.5, 14, 15), 4, 4)
+        p.setBrush(QBrush(QColor(40, 42, 50)))
+        p.drawEllipse(QPointF(10.5, 14), 3.6, 3.6)
+        p.setPen(QPen(D, 1.0))
+        p.setBrush(QBrush(Y))
+        p.drawRect(QRectF(17.5, 17.5, 8.5, 3.2))           # лента
+        p.setPen(QPen(D, 1.0))
+        for k in range(0, 4):
+            p.drawLine(QPointF(19.5 + k * 2, 17.5), QPointF(19.5 + k * 2, 18.9 if k % 2 else 19.6))
+        p.setPen(QPen(D, 1.4))
+        p.drawLine(QPointF(26, 16.3), QPointF(26, 21.9))   # крючок
+        p.setPen(_pen())
+        p.setBrush(Qt.NoBrush)
+    elif name == "close":
+        p.drawPolyline(QPolygonF([QPointF(6, 20), QPointF(6, 7), QPointF(21, 7), QPointF(21, 20)]))
+        p.setPen(_pen(ACC, 2))
+        p.drawLine(QPointF(6, 20), QPointF(21, 20))
+        _dot(p, 6, 20, r=1.6)
+        _dot(p, 21, 20, r=1.6)
     elif name == "check":
         p.drawEllipse(QPointF(14, 14), 10, 10)
         p.setPen(_pen(ACC, 2.2))

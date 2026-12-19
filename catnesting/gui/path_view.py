@@ -9,6 +9,7 @@ from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPolygon
 from PySide6.QtWidgets import (QApplication, QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem,
                                QGraphicsView)
 
+from ..cam.measure import snap2d
 from ..cam.paths import PLUNGE_SYMBOL, CamPath, Loop, nearest_snap, project_to_loop, segment_midpoint
 
 COL_OUTER = QColor(120, 190, 255)
@@ -121,6 +122,9 @@ class PathView(QGraphicsView):
         self.problems: set = set()
         self._drag_guides = []
         self._hidden = []
+        self._mpts: list = []                  # рулетка: точки замера
+        self._mitems: list = []
+        self._mhover = None
         self.sc.selectionChanged.connect(self._sel)
 
     # ------------------------------------------------------------------ данные
@@ -131,6 +135,10 @@ class PathView(QGraphicsView):
         self.sheet_w, self.sheet_h = w, h
         self.machine = machine
         self.ghost = None
+        self._mitems = []
+        self._mhover = None
+        if self.mode == "measure" and not keep_view:
+            self._mpts = []
         self.items_by_id.clear()
         self.loops = {l.id: l for l in loops}
         self.paths = paths
@@ -504,10 +512,79 @@ class PathView(QGraphicsView):
         self._fast_draw()
         self.scale(f, f)
 
+    # ------------------------------------------------------------------ рулетка
+    def _meas_pick(self, sp):
+        tol = 10.0 / max(self._scale_px(), 1e-9)
+        polys = [l.pts for l in self.loops.values() if l.pts is not None and len(l.pts) >= 2 and self._vis(l)]
+        w, h = self.sheet_w, self.sheet_h
+        corners = [(0, 0), (w, 0), (w, h), (0, h)]
+        r = snap2d(polys, sp.x(), sp.y(), tol, extra=corners)
+        if r is None:
+            r = snap2d([np.array(corners, float)], sp.x(), sp.y(), tol)
+        return r if r is not None else ((sp.x(), sp.y()), "точка")
+
+    def _meas_draw(self):
+        for it in self._mitems:
+            try:
+                self.sc.removeItem(it)
+            except RuntimeError:
+                pass
+        self._mitems = []
+        col = QColor(255, 220, 80)
+        pts = list(self._mpts)
+        hov = self._mhover
+        end = pts[1] if len(pts) == 2 else (hov[0] if (len(pts) == 1 and hov) else None)
+        if pts and end is not None:
+            pen = QPen(col, 0, Qt.DashLine)
+            pen.setCosmetic(True)
+            pen.setWidthF(1.6)
+            ln = self.sc.addLine(pts[0][0], pts[0][1], end[0], end[1], pen)
+            ln.setZValue(40)
+            self._mitems.append(ln)
+            dx, dy = end[0] - pts[0][0], end[1] - pts[0][1]
+            t = QGraphicsSimpleTextItem(f"{math.hypot(dx, dy):.2f} мм   ΔX {abs(dx):.2f}   ΔY {abs(dy):.2f}")
+            t.setBrush(QBrush(col))
+            f = t.font()
+            f.setBold(True)
+            t.setFont(f)
+            t.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+            t.setPos((pts[0][0] + end[0]) / 2, (pts[0][1] + end[1]) / 2)
+            t.setZValue(42)
+            self.sc.addItem(t)
+            self._mitems.append(t)
+        for q in pts:
+            d = self.sc.addEllipse(-4, -4, 8, 8, QPen(QColor(20, 22, 28), 1), QBrush(col))
+            d.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+            d.setPos(q[0], q[1])
+            d.setZValue(41)
+            self._mitems.append(d)
+        if hov is not None:
+            mc = {"вершина": QColor(90, 230, 110), "середина": QColor(90, 200, 255), "ребро": QColor(255, 150, 60)}.get(hov[1], QColor(230, 230, 230))
+            m = self.sc.addEllipse(-7, -7, 14, 14, QPen(mc, 2))
+            m.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+            m.setPos(hov[0][0], hov[0][1])
+            m.setZValue(41)
+            self._mitems.append(m)
+            lb = QGraphicsSimpleTextItem(hov[1])
+            lb.setBrush(QBrush(mc))
+            lb.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+            lb.setPos(hov[0][0], hov[0][1])
+            lb.setZValue(41)
+            self.sc.addItem(lb)
+            self._mitems.append(lb)
+
     def mousePressEvent(self, e):
         if e.button() == Qt.MiddleButton:
             self._pan = e.position().toPoint()
             self.setCursor(Qt.ClosedHandCursor)
+            return
+        if self.mode == "measure" and e.button() == Qt.LeftButton:
+            pt, kind = self._meas_pick(self.mapToScene(e.position().toPoint()))
+            if len(self._mpts) >= 2:
+                self._mpts = []
+            self._mpts.append(pt)
+            self._mhover = (pt, kind)
+            self._meas_draw()
             return
         if self.mode == "start" and e.button() == Qt.LeftButton:
             sp = self.mapToScene(e.position().toPoint())
@@ -634,8 +711,11 @@ class PathView(QGraphicsView):
 
     def set_mode(self, mode: str):
         self.mode = mode
-        self.setDragMode(QGraphicsView.NoDrag if mode == "start" else QGraphicsView.RubberBandDrag)
-        self.setCursor(Qt.CrossCursor if mode == "start" else Qt.ArrowCursor)
+        self.setDragMode(QGraphicsView.NoDrag if mode in ("start", "measure") else QGraphicsView.RubberBandDrag)
+        self.setCursor(Qt.CrossCursor if mode in ("start", "measure") else Qt.ArrowCursor)
+        if mode != "measure":
+            self._mpts, self._mhover = [], None
+            self._meas_draw()
         if mode != "start" and self.ghost is not None:
             self.sc.removeItem(self.ghost)
             self.ghost = None
@@ -643,6 +723,10 @@ class PathView(QGraphicsView):
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_G:                       # горячая клавиша: ставить точку врезания
             self.toggle_start.emit()
+            return
+        if e.key() == Qt.Key_Escape and self.mode == "measure":
+            self._mpts, self._mhover = [], None
+            self._meas_draw()
             return
         if e.key() == Qt.Key_Escape and self._drag is not None:
             self._drag_cancel()
@@ -665,6 +749,10 @@ class PathView(QGraphicsView):
         super().keyPressEvent(e)
 
     def mouseMoveEvent(self, e):
+        if self.mode == "measure" and self._pan is None:
+            self._mhover = self._meas_pick(self.mapToScene(e.position().toPoint()))
+            self._meas_draw()
+            return
         if self.mode == "start" and self._pan is None:
             sp = self.mapToScene(e.position().toPoint())
             b = self._nearest_path_point(sp.x(), sp.y())

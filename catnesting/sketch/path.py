@@ -339,3 +339,23 @@ def transform(nodes, m):
             nd.a = _t(apply_mat(m, _v(nd.a)))
         if nd.b is not None:
             nd.b = _t(apply_mat(m, _v(nd.b)))
+
+
+def delete_segment(nodes, closed, i):
+    """Удалить сегмент i (между узлами i и i+1). Замкнутый контур становится разомкнутым, разомкнутый делится на две части.
+    -> список новых узловых списков (пустые и из одного узла отбрасываются)."""
+    n = len(nodes)
+    ns = clone(nodes)
+    if closed:
+        order = [(i + 1 + k) % n for k in range(n)]          # начинаем сразу за удалённым сегментом
+        pieces = [[ns[j] for j in order]]
+    else:
+        pieces = [ns[:i + 1], ns[i + 1:]]
+    out = []
+    for pc in pieces:
+        if len(pc) < 2:
+            continue
+        pc[0].a = None
+        pc[-1].b = None
+        out.append(pc)
+    return out

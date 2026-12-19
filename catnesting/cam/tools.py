@@ -9,8 +9,8 @@ from dataclasses import asdict, dataclass, field, fields
 KINDS = {"straight": "Прямая", "spiral_up": "Спиральная позитивная", "spiral_down": "Спиральная негативная",
          "compression": "Компрессионная", "diamond_corn": "Алмазная «кукуруза»",
          "v_bit": "V-образная", "roundover": "Фасонная с дугой", "ball": "Сферическая",
-         "profile": "Фасонная (в разработке)", "combo": "Комбинированная (в разработке)", "custom": "Своя (в разработке)"}
-PROFILE_KINDS = ("v_bit", "roundover", "ball")                                           # фасонные: профиль режущей части не прямоугольный
+         "profile": "Фасонная (в разработке)", "combo": "Комбинированная (в разработке)", "custom": "Свой профиль (из DXF)"}
+PROFILE_KINDS = ("v_bit", "roundover", "ball", "custom")                                           # фасонные: профиль режущей части не прямоугольный
 READY_KINDS = ("straight", "spiral_up", "spiral_down", "compression", "diamond_corn") + PROFILE_KINDS   # остальные — задел на будущее
 PLUNGE = {"direct": "Прямое врезание", "ramp": "Наклоном зигзагом", "helix": "По спирали (для отверстий)"}
 MAT_GROUPS = ["ЛДСП", "МДФ", "Фанера", "ХДФ", "Массив", "Пластик"]
@@ -40,6 +40,7 @@ class Tool:
     arc_r: float = 6.0                      # фасонная: радиус дуги, мм
     inner_d: float = 4.0                    # фасонная: внутренний диаметр (направляющая), мм
     rel_offset: float = 0.0                 # относительное смещение оси от кромки (по горизонтали): ось = D/2 (или d/2) + смещение + припуск
+    profile: list = field(default_factory=list)   # свой профиль: [[ρ, h], ...] вдоль сечения режущей части (из DXF)
     rel_inner: bool = False                 # смещение считать от внутреннего диаметра, а не от наружного
     clockwise: bool = False                 # направление вращения/обхода: False — против часовой (встречное)
     materials: list = field(default_factory=lambda: ["ЛДСП", "МДФ", "Фанера"])   # группы материалов для авто/полуавто
@@ -65,6 +66,8 @@ class Tool:
             return self.arc_r
         if self.kind == "ball":
             return self.diameter / 2.0
+        if self.kind == "custom" and self.profile:
+            return max(float(p[1]) for p in self.profile)
         return self.cut_length
 
     def profile_h(self, rho):
@@ -80,6 +83,17 @@ class Tool:
             r = max(self.arc_r, 0.1)
             d2 = min(self.inner_d / 2.0, R)
             h = np.where(rho <= max(R - r, d2), 0.0, np.sqrt(np.maximum(r * r - (R - np.minimum(rho, R)) ** 2, 0.0)))
+        elif self.kind == "custom" and len(self.profile) >= 2:
+            from .profile_dxf import envelope
+            key = tuple(map(tuple, self.profile))
+            c = self.__dict__.get("_envc")
+            if c is None or c[0] != key:
+                c = (key, *envelope(self.profile))
+                self.__dict__["_envc"] = c
+            g, hh = c[1], c[2]
+            ok = np.isfinite(hh)
+            h = np.interp(rho, g[ok], hh[ok], right=np.inf) if ok.any() else np.zeros_like(rho)
+            R = float(g[-1])
         else:
             h = np.zeros_like(rho)
         return np.where(rho <= R + 1e-9, h, np.inf)
@@ -90,6 +104,20 @@ class Tool:
         R = self.diameter / 2.0
         if not self.is_profile:
             return [(0.0, R)]
+        if self.kind == "custom":
+            if len(self.profile) < 2:
+                return [(0.0, R)]
+            from .profile_dxf import envelope
+            g, hh = envelope(self.profile)
+            hmax = self.cut_len_calc
+            res, prev = [], 0.0
+            for k in range(1, n + 1):
+                h1 = hmax * k / n
+                ok = hh <= h1 + 1e-9
+                rho = float(g[ok].max()) if ok.any() else 0.0
+                if rho > 1e-6:
+                    res.append((hmax * (k - 1) / n, rho))
+            return res or [(0.0, R)]
         out = [(0.0, 0.0)]
         if self.kind == "ball":
             for k in range(1, n + 1):

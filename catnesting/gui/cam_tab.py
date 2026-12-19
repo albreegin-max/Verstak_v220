@@ -90,7 +90,29 @@ def kind_pixmap(kind: str, size: int = 56) -> QPixmap:
     return pm
 
 
-def kind_icon(kind: str, size: int = 40) -> QIcon:
+def profile_pixmap(profile, size: int = 56) -> QPixmap:
+    """Сечение своей фрезы: профиль (ρ, h) зеркально по оси, кончик внизу."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    if len(profile) >= 2:
+        R = max(float(r) for r, _h in profile) or 1.0
+        H = max(float(h) for _r, h in profile) or 1.0
+        k = 0.8 * size / max(2 * R, H)
+        cx, base = size / 2.0, size * 0.92
+        right = [QPointF(cx + r * k, base - h * k) for r, h in profile]
+        left = [QPointF(cx - r * k, base - h * k) for r, h in reversed(profile)]
+        p.setPen(QPen(QColor(70, 76, 86), 1.2))
+        p.setBrush(QColor(214, 170, 60))
+        p.drawPolygon(QPolygonF(left + right))
+    p.end()
+    return pm
+
+
+def kind_icon(kind: str, size: int = 40, profile=None) -> QIcon:
+    if kind == "custom" and profile:
+        return QIcon(profile_pixmap(profile, size))
     return QIcon(kind_pixmap(kind, size))
 
 
@@ -219,6 +241,12 @@ class ToolDialog(QDialog):
         self.rel = _d(-100, 100, t.rel_offset, 2, " мм", 0.1)
         self.rel.setToolTip("Относительное смещение оси фрезы от кромки детали по горизонтали. Ось = радиус (D/2) + смещение + припуск траектории.\n"
                             "Например, у фрезы D22 с концевиком 7,8 мм смещение −7,8 ставит концевик ровно на кромку — припуск каждый раз вводить не нужно.")
+        self._profile = [list(map(float, q)) for q in (t.profile or [])]
+        self.btn_prof = QPushButton("Загрузить профиль из DXF…")
+        self.btn_prof.setToolTip("Чертёж сечения режущей части: ось фрезы — вертикаль X=0, кончик — Y=0.\n"
+                                 "Можно нарисовать одну сторону или обе, линией или замкнутым контуром (из Corel, Базис, ArtCAM, рисовалки).")
+        self.btn_prof.clicked.connect(self._load_profile)
+        self.lb_prof = QLabel()
         self.rel_inner = QCheckBox("считать от внутреннего диаметра")
         self.rel_inner.setChecked(bool(t.rel_inner))
         self.lb_fin = QLabel()
@@ -239,6 +267,8 @@ class ToolDialog(QDialog):
         self.lb_ready = QLabel("Этот тип пока не рабочий: параметры сохраняются, траектории по нему не строятся.")
         self.lb_ready.setWordWrap(True)
         f.addRow(self.lb_ready)
+        f.addRow("Профиль", self.btn_prof)
+        f.addRow("", self.lb_prof)
         f.addRow("Диаметр", self.dia)
         f.addRow("Рабочая длина", self.cutlen)
         f.addRow("Угол при вершине (A)", self.angle_v)
@@ -272,7 +302,7 @@ class ToolDialog(QDialog):
             row.addWidget(c)
         lay.addLayout(row)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        bb.accepted.connect(self.accept)
+        bb.accepted.connect(self._ok)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
         self._kind_changed()
@@ -290,14 +320,45 @@ class ToolDialog(QDialog):
 
     def _build_geom(self) -> Tool:
         return Tool(kind=self.kind.currentData(), diameter=self.dia.value(), angle=self.angle_v.value(), arc_r=self.arc_r.value(),
-                    inner_d=self.inner_d.value(), rel_offset=self.rel.value(), rel_inner=self.rel_inner.isChecked(), cut_length=self.cutlen.value())
+                    inner_d=self.inner_d.value(), rel_offset=self.rel.value(), rel_inner=self.rel_inner.isChecked(), cut_length=self.cutlen.value(),
+                    profile=self._profile)
+
+    def _load_profile(self):
+        from PySide6.QtWidgets import QFileDialog
+        from ..cam.profile_dxf import profile_from_dxf
+        path, _ = QFileDialog.getOpenFileName(self, "Профиль фрезы (DXF)", "", "Чертежи DXF (*.dxf);;Все файлы (*)")
+        if not path:
+            return
+        try:
+            pr = profile_from_dxf(path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Профиль фрезы", f"Не удалось прочитать профиль: {exc}")
+            return
+        self._profile = pr
+        self.dia.setValue(round(2 * max(r for r, _h in pr), 2))
+        if self.name.text().strip() in ("", "Фреза 8 мм", "Свой профиль"):
+            self.name.setText("Свой профиль " + os.path.splitext(os.path.basename(path))[0])
+        self._kind_changed()
+
+    def _prof_info(self):
+        if len(self._profile) < 2:
+            self.lb_prof.setText("<span style='color:#e8a33d'>Профиль не загружен — загрузите DXF с сечением режущей части.</span>")
+            return
+        R = max(r for r, _h in self._profile)
+        H = max(h for _r, h in self._profile)
+        self.lb_prof.setText(f"Точек: {len(self._profile)} · Ø{2 * R:g} мм · высота профиля {H:g} мм")
 
     def _kind_changed(self, *_):
         k = self.kind.currentData()
-        self.pic.setPixmap(kind_pixmap(k, 64))
+        self.pic.setPixmap(profile_pixmap(self._profile, 64) if (k == "custom" and len(self._profile) >= 2) else kind_pixmap(k, 64))
         self.lb_ready.setVisible(k not in READY_KINDS)
         prof = k in PROFILE_KINDS
         self._row_vis(self.cutlen, not prof)
+        self._row_vis(self.btn_prof, k == "custom")
+        self._row_vis(self.lb_prof, k == "custom")
+        self.dia.setEnabled(k != "custom" or len(self._profile) < 2)
+        if k == "custom":
+            self._prof_info()
         self._row_vis(self.angle_v, k == "v_bit")
         self._row_vis(self.arc_r, k == "roundover")
         self._row_vis(self.inner_d, k == "roundover")
@@ -312,6 +373,12 @@ class ToolDialog(QDialog):
     def result_tool(self) -> Tool:
         return self._build()
 
+    def _ok(self):
+        if self.kind.currentData() == "custom" and len(self._profile) < 2:
+            QMessageBox.warning(self, "Фреза", "Для своей фрезы загрузите профиль из DXF.")
+            return
+        self.accept()
+
     def _build(self) -> Tool:
         t = Tool(name=self.name.text().strip() or "Фреза", group=self.group.currentText().strip() or "Концевые",
                  kind=self.kind.currentData(), diameter=self.dia.value(), cut_length=self.cutlen.value(),
@@ -321,6 +388,7 @@ class ToolDialog(QDialog):
                  clockwise=self.cw.currentIndex() == 1, materials=[g for g, c in self.mats.items() if c.isChecked()])
         t.angle, t.arc_r, t.inner_d = self.angle_v.value(), self.arc_r.value(), self.inner_d.value()
         t.rel_offset, t.rel_inner = self.rel.value(), self.rel_inner.isChecked()
+        t.profile = [list(q) for q in self._profile] if t.kind == "custom" else []
         if t.is_profile:
             t.cut_length = max(t.cut_len_calc, t.cut_length)
         t.machine = self.machine.currentData() or ""
@@ -384,7 +452,7 @@ class PathDialog(QDialog):
         self.depth = _d(0, 200, path.depth_value, 2, " мм", 0.5)
         self.depth.setToolTip("«как в слое» — глубина из слоя (Z_…, NZ_…, VO_…), а если её там нет — насквозь")
         self.depth.setSpecialValueText("как в слое")
-        self.allow = _d(-10, 10, getattr(path, "allowance", 0.0), 2, " мм", 0.01)
+        self.allow = _d(-200, 200, getattr(path, "allowance", 0.0), 2, " мм", 0.01)
         self.allow.setToolTip("Припуск: + оставляет материал, − снимает с запасом. Для реза «вдоль вектора» не действует.")
         self.side = QComboBox()
         for k, v in SIDES.items():
@@ -572,7 +640,7 @@ class MakeDialog(QDialog):
         self.depth = _d(0, 200, last.get("depth", 0.0), 2, " мм", 0.5)
         self.depth.setToolTip("«как в слое» — глубина из слоя (Z_…, NZ_…, VO_…), а если её там нет — насквозь")
         self.depth.setSpecialValueText("как в слое")
-        self.allow = _d(-10, 10, last.get("allowance", 0.0), 2, " мм", 0.01)
+        self.allow = _d(-200, 200, last.get("allowance", 0.0), 2, " мм", 0.01)
         self.allow.setToolTip("Припуск: + оставляет материал на стенке (фреза дальше от готового контура), − снимает с запасом.\n"
                               "Для реза «вдоль вектора» не действует.")
         self.climb = QComboBox()
@@ -728,7 +796,14 @@ class MachinePage(QWidget):
         self.btn_start.setToolTip("Клавиша G: затем кликните на векторе траектории — врезание начнётся в этой точке (по умолчанию липнет только к внешним контурам; Ctrl — и к внутренним; Shift — к середине прямого отрезка; Alt — к углам, четвертям сторон и окружностей). Esc — выход.")
         b_fit = QPushButton("Показать всё")
         b_fit.clicked.connect(lambda: self.view.fit())
-        for b in (b_all, self.btn_start, b_fit):
+        from .sketch_icons import icon as _sk_icon
+        self.btn_meas = QPushButton(" Рулетка")
+        self.btn_meas.setIcon(_sk_icon("measure", 20))
+        self.btn_meas.setCheckable(True)
+        self.btn_meas.setToolTip("Рулетка: наведите курсор — точка липнет к вершинам, серединам и рёбрам контуров и углам листа;\n"
+                                 "клик — первая точка, ведите ко второй (пунктир и размер), второй клик фиксирует. Esc — сбросить.")
+        self.btn_meas.toggled.connect(self._meas_mode)
+        for b in (b_all, self.btn_start, self.btn_meas, b_fit):
             bar.addWidget(b)
         bar.addStretch(1)
         self.view = PathView()
@@ -871,6 +946,7 @@ class MachinePage(QWidget):
         from PySide6.QtCore import QSize
         self.lst_tools.setIconSize(QSize(36, 36))
         self.lst_tools.itemDoubleClicked.connect(lambda *_: self._edit_tool())
+        self.lst_tools.itemClicked.connect(lambda it: it.data(Qt.UserRole) == -2 and QTimer.singleShot(0, self._new_custom_tool))
         s.form.addRow(self.lst_tools)
         row = QHBoxLayout()
         for text, fn in (("Создать", self._new_tool), ("Изменить", self._edit_tool), ("Удалить", self._del_tool),
@@ -982,11 +1058,10 @@ class MachinePage(QWidget):
                 self.lst_tools.addItem(t.title + f"\n{KINDS[t.kind]} · {t.feed / 1000:g} м/мин")
                 it = self.lst_tools.item(self.lst_tools.count() - 1)
                 it.setData(Qt.UserRole, self.tools.index(t))
-                it.setIcon(kind_icon(t.kind, 36))
+                it.setIcon(kind_icon(t.kind, 36, t.profile))
         if g == "Фасонные":                                       # своя фасонная фреза рисуется во вкладке «Эскиз» — позже
-            it = QListWidgetItem("＋ Создать свою фрезу…  (скоро: профиль из эскиза)")
-            it.setData(Qt.UserRole, -1)
-            it.setFlags(Qt.NoItemFlags)
+            it = QListWidgetItem("＋ Создать свою фрезу…  (профиль из DXF)")
+            it.setData(Qt.UserRole, -2)
             self.lst_tools.addItem(it)
         from ..cam.tools import suggest_tools
         sug = suggest_tools(self.tools, c.get("diameter", 0) or 0, c.get("thickness", 0) or 0, machine=mach)
@@ -1017,6 +1092,14 @@ class MachinePage(QWidget):
 
     def _new_tool(self):
         d = ToolDialog(Tool(machine=self.cb_machine.currentText()), self._groups(), self._machines(), self)
+        if d.exec() == QDialog.Accepted:
+            self.tools.append(d.result_tool())
+            save_tools(self.tools)
+            self.refresh()
+
+    def _new_custom_tool(self):
+        t = Tool(name="Свой профиль", group="Фасонные", kind="custom", machine=self.cb_machine.currentText())
+        d = ToolDialog(t, self._groups(), self._machines(), self)
         if d.exec() == QDialog.Accepted:
             self.tools.append(d.result_tool())
             save_tools(self.tools)
@@ -1765,7 +1848,17 @@ class MachinePage(QWidget):
             del lst[k]
         self._refresh_view(select=[])
 
+    def _meas_mode(self, on: bool):
+        if on and self.btn_start.isChecked():
+            self.btn_start.setChecked(False)
+        self.view.set_mode("measure" if on else "select")
+        if on:
+            self.view.setFocus()
+            self.lb_sel.setText("Рулетка: кликните первую точку, ведите ко второй — пунктир и размер; второй клик фиксирует, Esc — сбросить.")
+
     def _start_mode(self, on: bool):
+        if on and getattr(self, "btn_meas", None) is not None and self.btn_meas.isChecked():
+            self.btn_meas.setChecked(False)
         self.view.set_mode("start" if on else "select")
         if on:
             self.view.setFocus()

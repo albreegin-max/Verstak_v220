@@ -244,7 +244,7 @@ def _levels_of(paths, thickness):
         zmin = min(zs)
         base_lvl = max(thickness + zmin, 0.0)
         r = p.tool.diameter / 2.0
-        steps = p.tool.profile_steps(8) if p.tool.is_profile else [(0.0, r)]     # фасонная: ступени профиля на разной высоте
+        steps = p.tool.profile_steps(16) if p.tool.is_profile else [(0.0, r)]     # фасонная: ступени профиля на разной высоте
         x = y = 0.0
         z = 50.0
         poly = []

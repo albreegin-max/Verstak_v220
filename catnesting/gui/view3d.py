@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QHBoxLayout, QLabel, QPus
 
 from ..cam import solid as solidmod
 from ..cam import view3d_math as vm
+from ..cam.measure import Snap3D
 
 COL_X, COL_Y, COL_Z = QColor(226, 84, 72), QColor(104, 200, 92), QColor(78, 140, 232)
 
@@ -40,7 +41,12 @@ class Canvas3D(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumHeight(260)
-        self.setMouseTracking(False)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.meas = False                 # режим «Рулетка»
+        self.m_pts: list = []             # зафиксированные точки замера (x, y, z сцены)
+        self.m_hover = None               # (xyz, вид привязки) под курсором
+        self.snap3 = None                 # cam.measure.Snap3D
         self.machine = None
         self.sw = self.sh = 0.0
         self.thick = 16.0
@@ -96,12 +102,53 @@ class Canvas3D(QWidget):
         self._busy = False
         self.update()
 
+    def set_measure(self, on: bool):
+        self.meas = bool(on)
+        self.m_pts, self.m_hover = [], None
+        self.setCursor(Qt.CrossCursor if on else Qt.ArrowCursor)
+        self.setFocus()
+        self.update()
+
+    def _unproj(self, sx: float, sy: float, Z: float):
+        a, e = math.radians(self.az), math.radians(self.el)
+        se, ce = math.sin(e), math.cos(e)
+        if se < 0.05:
+            return None
+        xr = (sx - self.width() / 2 - self.pan.x()) / self.zoom
+        sv = -(sy - self.height() / 2 - self.pan.y()) / self.zoom
+        yr = (sv - Z * ce) / se
+        ca, sa = math.cos(a), math.sin(a)
+        return xr * ca + yr * sa, -xr * sa + yr * ca, yr
+
+    def _pick_at(self, pos):
+        if self.snap3 is None:
+            return None
+        return self.snap3.pick(pos.x(), pos.y(), self._proj, self._unproj, 12.0)
+
+    def keyPressEvent(self, e):
+        if self.meas and e.key() == Qt.Key_Escape:
+            self.m_pts, self.m_hover = [], None
+            self.update()
+            return
+        super().keyPressEvent(e)
+
     def mousePressEvent(self, e):
+        if self.meas and e.button() == Qt.LeftButton and not (e.modifiers() & Qt.AltModifier):
+            r = self._pick_at(e.position())
+            if r is not None:
+                if len(self.m_pts) >= 2:
+                    self.m_pts = []
+                self.m_pts.append(tuple(float(v) for v in r[0]))
+            self.update()
+            return
         self._drag = (e.button(), e.position())
         self._start_interact()
 
     def mouseMoveEvent(self, e):
         if not self._drag:
+            if self.meas:
+                self.m_hover = self._pick_at(e.position())
+                self.update()
             return
         b, p0 = self._drag
         d = e.position() - p0
@@ -183,6 +230,8 @@ class Canvas3D(QWidget):
                     p.drawPolyline(QPolygonF(q))
         # шкалы вдоль граней стола
         self._rulers(p, m, x0, y0, x1, y1, txt, sub)
+        if self.meas:
+            self._paint_measure(p)
         # оси X Y Z в нуле станка
         self._axes(p, m, x0, y0, x1, y1)
         p.setPen(sub)
@@ -190,6 +239,60 @@ class Canvas3D(QWidget):
         p.end()
 
     # ---------- тело плиты
+    def _paint_measure(self, p):
+        col = QColor(255, 220, 80)
+        pts = list(self.m_pts)
+        hov = self.m_hover
+        end = None
+        if len(pts) == 1 and hov is not None:
+            end = tuple(float(v) for v in hov[0])
+        elif len(pts) == 2:
+            end = pts[1]
+        if pts and end is not None:
+            a, b = self._P(*pts[0]), self._P(*end)
+            p.setPen(QPen(col, 1.6, Qt.DashLine))
+            p.drawLine(a, b)
+            d = [end[i] - pts[0][i] for i in range(3)]
+            L = math.sqrt(sum(v * v for v in d))
+            label = f"{L:.2f} мм    ΔX {abs(d[0]):.2f}   ΔY {abs(d[1]):.2f}   ΔZ {abs(d[2]):.2f}"
+            mid = QPointF((a.x() + b.x()) / 2, (a.y() + b.y()) / 2 - 12)
+            f = p.font()
+            f.setPointSize(10)
+            f.setBold(True)
+            p.setFont(f)
+            w = p.fontMetrics().horizontalAdvance(label) + 12
+            r = QRectF(mid.x() - w / 2, mid.y() - 16, w, 20)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(20, 22, 28, 210))
+            p.drawRoundedRect(r, 4, 4)
+            p.setPen(col)
+            p.drawText(r, Qt.AlignCenter, label)
+        for q in pts:
+            c = self._P(*q)
+            p.setPen(QPen(QColor(20, 22, 28), 1))
+            p.setBrush(col)
+            p.drawEllipse(c, 5, 5)
+        if hov is not None:
+            c = self._P(*hov[0])
+            kind = hov[1]
+            mc = {"вершина": QColor(90, 230, 110), "середина ребра": QColor(90, 200, 255), "ребро": QColor(255, 150, 60),
+                  "поверхность": QColor(230, 230, 230)}.get(kind, col)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(mc, 2))
+            if kind == "вершина":
+                p.drawRect(QRectF(c.x() - 6, c.y() - 6, 12, 12))
+            elif kind == "поверхность":
+                p.drawLine(QPointF(c.x() - 7, c.y()), QPointF(c.x() + 7, c.y()))
+                p.drawLine(QPointF(c.x(), c.y() - 7), QPointF(c.x(), c.y() + 7))
+            else:
+                p.drawEllipse(c, 6, 6)
+            f = p.font()
+            f.setPointSize(9)
+            f.setBold(False)
+            p.setFont(f)
+            p.setPen(mc)
+            p.drawText(QPointF(c.x() + 10, c.y() - 8), kind)
+
     def set_solid(self, sol, tex: QImage, tex_s: float):
         """Готовит геометрию тела для рисования: два уровня детализации, всё в координатах сцены."""
         self.solid, self.tex, self.tex_s = sol, tex, tex_s
@@ -225,6 +328,9 @@ class Canvas3D(QWidget):
                 loops = [solidmod.simplify_loop(q, tol) if tol > 0 else q for q in L.loops]
                 lv.append({"z": L.z, "loops": [to_scene(q) for q in loops], "segs": segs(loops)})
             self.prep[name] = {"levels": lv, "rect": to_scene(rect), "rect_segs": segs([rect])}
+        hi = self.prep["hi"]
+        self.snap3 = Snap3D([(lv["z"], lv["loops"]) for lv in hi["levels"]], hi["rect"], sol.thickness)
+        self.m_pts, self.m_hover = [], None
         self.update()
 
     def _proj(self, X, Y, Z):
@@ -397,6 +503,15 @@ class View3D(QWidget):
             b = QPushButton(text)
             b.clicked.connect(lambda _=False, k=key: self.cv.preset(k))
             bar.addWidget(b)
+        from .sketch_icons import icon as _sk_icon
+        self.btn_meas = QPushButton(" Рулетка")
+        self.btn_meas.setIcon(_sk_icon("measure", 20))
+        self.btn_meas.setCheckable(True)
+        self.btn_meas.setToolTip("Рулетка: наведите курсор — точка липнет к вершине, середине ребра, ребру и поверхности (как в 3ds Max); "
+                                 "кликните первую точку, ведите ко второй — между ними пунктир и размер; второй клик фиксирует.\n"
+                                 "Alt+ЛКМ — вращать, пока включена рулетка. Esc — сбросить замер.")
+        self.btn_meas.toggled.connect(lambda on: self.cv.set_measure(on))
+        bar.addWidget(self.btn_meas)
         self.chk_paths = QCheckBox("Траектории")
         self.chk_paths.toggled.connect(self._toggle_paths)
         bar.addWidget(self.chk_paths)

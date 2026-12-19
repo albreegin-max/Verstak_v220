@@ -301,7 +301,8 @@ class MainWindow(QMainWindow):
                                                "Чертежи и карты: габариты, спецификации, карты сверловки, печать.\n"
                                                "Раздел в разработке — пока здесь пусто."))
         from .sketch_tab import SketchTab
-        self.sketch_tab = SketchTab(self._sketch_to_layout, lambda: [(m.name, float(m.eff_thickness or 0)) for m in self.library.all()])
+        self.sketch_tab = SketchTab(self._sketch_to_layout, lambda: [(m.name, float(m.eff_thickness or 0)) for m in self.library.all()],
+                                    material_of=lambda n: next((m for m in self.library.all() if m.name == n), None))
         self.stack.addWidget(self.sketch_tab)
         self.stack.addWidget(split)
         from .cam_tab import CamTab

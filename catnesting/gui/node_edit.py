@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import copy
 import math
 
 import numpy as np
@@ -80,6 +81,7 @@ class NodeEditor:
         self.drag = None
         self.band = None
         self.bar = None
+        self._restore = None         # окружность/дуга, временно ставшая кривой (4 узла); без правок возвращается обратно
 
     # ------------------------------------------------------------ доступ
     def ent(self):
@@ -89,7 +91,20 @@ class NodeEditor:
         e = self.ent()
         return e is not None and e.kind == "path"
 
+    def _revert_untouched(self):
+        """Окружность/дугу, которую только «потрогали» узлами, возвращаем как была: сверловка и DXF остаются настоящими окружностями."""
+        r, self._restore = self._restore, None
+        e = self.ent()
+        if r is None or e is None or e.kind != "path" or r["id"] != e.id:
+            return
+        same = len(e.bz) == len(r["bz"]) and all(
+            a.p == b.p and a.a == b.a and a.b == b.b for a, b in zip(e.bz, r["bz"]))
+        if same:
+            o = r["ent"]
+            e.kind, e.pts, e.r, e.a0, e.a1, e.bz, e.closed = o.kind, o.pts, o.r, o.a0, o.a1, [], o.closed
+
     def reset(self):
+        self._revert_untouched()
         self.eid, self.sel, self.seg, self.drag, self.band = None, set(), None, None, None
         self._sync()
 
@@ -98,7 +113,12 @@ class NodeEditor:
         if e is None:
             self.reset()
             return
-        if e.kind in ("line", "poly"):
+        self._revert_untouched()
+        if e.kind in ("circle", "arc"):                      # окружность = 4 узла, как в Corel; эллипс получается правкой узлов
+            orig = copy.deepcopy(e)
+            e.to_path()
+            self._restore = {"id": e.id, "ent": orig, "bz": bz.clone(e.bz)}
+        elif e.kind in ("line", "poly"):
             e.to_path()
         self.eid = e.id
         self.sel, self.seg = set(), None
@@ -425,7 +445,10 @@ class NodeEditor:
             self.v.status.emit("Кликните по объекту в режиме «Узлы».")
             return
         self.v.sk.snapshot()
-        if e.to_path():
+        self._restore = None
+        if e.kind == "path":
+            self.v.status.emit("Это уже кривая.")
+        elif e.to_path():
             self.sel, self.seg = set(), None
             self.v.status.emit("Объект стал кривой: теперь доступны ручки и изгиб сегментов.")
         self.v.rebuild()
@@ -463,7 +486,34 @@ class NodeEditor:
         self.v.rebuild()
         self._sync()
 
+    def delete_segment(self):
+        """Удалить выбранный сегмент (вектор): замкнутый контур размыкается, разомкнутый делится на две кривые."""
+        e = self.ent()
+        if e is None or e.kind != "path" or self.seg is None:
+            return
+        sk = self.v.sk
+        sk.snapshot()
+        parts = bz.delete_segment(e.bz, e.closed, self.seg)
+        if not parts:
+            sk.delete({e.id})
+            self.eid = None
+            self.v.sel, self.v.order = set(), []
+            self.v.status.emit("Сегмент был последним — объект удалён.")
+        else:
+            e.bz, e.closed = parts[0], False
+            for extra in parts[1:]:
+                ne = copy.deepcopy(e)
+                ne.bz, ne.closed, ne.group = extra, False, 0
+                sk.add(ne, snap=False)
+            self.v.status.emit("Сегмент удалён." + (" Кривая разделилась на две." if len(parts) > 1 else ""))
+        self.sel, self.seg = set(), None
+        self.v.rebuild()
+        self._sync()
+
     def delete(self):
+        if self.seg is not None and self.is_path():
+            self.delete_segment()
+            return
         if not self._need("Выберите узлы для удаления"):
             return
         e = self.ent()

@@ -30,6 +30,9 @@ class Entity:
     group: int = 0                 # «объединённый» объект (Corel: Combine) — выбирается целиком
     bz: list = field(default_factory=list)       # kind == "path": узлы с ручками (sketch/path.py)
     tool: str = ""                 # инструмент паза: "" — обычный, "ball" — шаровая, "v90" — V-фреза с углом
+    lw: float = 0.0                # толщина линии, мм (0 — по умолчанию); только вид и DXF-чертёж, на ЧПУ не влияет
+    color: str = ""                # цвет линии "#rrggbb" ("" — цвет слоя)
+    fill: str = ""                 # заливка замкнутого контура: "" — нет, "#rrggbb" — цвет, "mat:Название" — материал; только вид
 
     def title(self) -> str:
         if self.name:
@@ -423,11 +426,13 @@ class Sketch:
             else:
                 ne = copy.deepcopy(e)
                 if e.kind in ("circle", "arc", "path"):
-                    o = e.outline(0.02)
-                    closed = e.is_closed()
-                    if closed and len(o) > 1 and np.allclose(o[0], o[-1]):
-                        o = o[:-1]
-                    ne.kind, ne.pts, ne.bulges, ne.closed, ne.r, ne.bz = "poly", [tuple(map(float, q)) for q in o], [0.0] * len(o), closed, 0.0, []
+                    # кривая Безье растягивается по осям точно: окружность → эллипс с 4 узлами, без россыпи точек
+                    ne.to_path()
+                    bzpath.transform(ne.bz, mat_translate(cx, cy) @ np.diag([sx, sy, 1.0]) @ mat_translate(-cx, -cy))
+                    ne.id = e.id
+                    self.entities[i] = ne
+                    n += 1
+                    continue
                 ne.pts = [(cx + (p[0] - cx) * sx, cy + (p[1] - cy) * sy) for p in ne.pts]
                 if ne.kind == "poly" and any(abs(b) > 1e-12 for b in ne.bulges):
                     o = e.outline(0.02)                                  # дуги внутри ломаной — тоже в точки
@@ -608,6 +613,85 @@ class Sketch:
         if loose:
             out.append(f"Разомкнутые контуры на рабочих слоях: {loose} шт. — замкните их (команда «Склеить»)")
         return out
+
+    # ------------------------------------------------------------ порядок, замыкание
+    def reorder(self, ids, mode: str) -> int:
+        """Порядок отрисовки (сверху — последние): front / back — в край, forward / backward — на один шаг."""
+        ids = set(ids)
+        sel = [e for e in self.entities if e.id in ids]
+        if not sel or len(sel) == len(self.entities):
+            return 0
+        self.snapshot()
+        rest = [e for e in self.entities if e.id not in ids]
+        if mode == "front":
+            self.entities = rest + sel
+        elif mode == "back":
+            self.entities = sel + rest
+        else:
+            lst = list(self.entities)
+            rng = range(len(lst) - 2, -1, -1) if mode == "forward" else range(1, len(lst))
+            for i in rng:
+                a, b = (i, i + 1) if mode == "forward" else (i, i - 1)
+                if lst[a].id in ids and lst[b].id not in ids:
+                    lst[a], lst[b] = lst[b], lst[a]
+            self.entities = lst
+        return len(sel)
+
+    def close_selected(self, ids, tol: float = 0.5):
+        """Замкнуть выбранные векторы: цепочки отрезков/дуг/полилиний с близкими концами склеиваются в один контур,
+        оставшиеся разомкнутые кривые замыкаются прямым сегментом. -> (склеено цепочек, замкнуто, не удалось, id результата)."""
+        ids = set(ids)
+        sel = [e for e in self.entities if e.id in ids]
+        cand = [e for e in sel if not e.is_closed() and e.kind in ("line", "poly", "arc", "path")]
+        if not cand:
+            return 0, 0, 0, set()
+        self.snapshot()
+        joined = closed = bad = 0
+        out_ids = {e.id for e in sel if e.is_closed()}
+        keep = list(self.entities)
+        flat = [e for e in cand if e.kind != "path"]
+        res: list[Entity] = [e for e in cand if e.kind == "path"]
+        for ch in _chains(flat, tol):
+            if len(ch) >= 2:
+                pts, bulges, ok = _chain_to_poly(ch, tol)
+                if pts is not None:
+                    gone = {e.id for e in ch}
+                    keep = [e for e in keep if e.id not in gone]
+                    ne = Entity("poly", ch[0].layer, pts, bulges, ok, id=self._next, lw=ch[0].lw, color=ch[0].color)
+                    self._next += 1
+                    keep.append(ne)
+                    joined += 1
+                    res.append(ne)
+                    continue
+            res += ch
+        for e in res:
+            if e.is_closed():
+                out_ids.add(e.id)
+                continue
+            if e.kind == "line":
+                bad += 1
+                out_ids.add(e.id)
+                continue
+            if e.kind == "arc":
+                e.to_path()
+            if e.kind == "path":
+                if len(e.bz) < 2:
+                    bad += 1
+                    continue
+                a, b = np.array(e.bz[0].p), np.array(e.bz[-1].p)
+                if len(e.bz) > 2 and float(np.hypot(*(a - b))) < 1e-6:
+                    e.bz[0].a = e.bz[-1].a
+                    e.bz.pop()
+                e.closed = True
+            else:
+                bl = list(e.bulges) + [0.0] * (len(e.pts) - len(e.bulges))
+                if len(e.pts) > 2 and float(np.hypot(e.pts[0][0] - e.pts[-1][0], e.pts[0][1] - e.pts[-1][1])) < 1e-6:
+                    e.pts, bl = e.pts[:-1], bl[:-1]
+                e.bulges, e.closed = bl, True
+            closed += 1
+            out_ids.add(e.id)
+        self.entities = keep
+        return joined, closed, bad, out_ids
 
     def join_open(self, tol: float = 0.05) -> int:
         """Склеить цепочки отрезков/дуг/полилиний с совпадающими концами (по слою) в замкнутые полилинии."""
