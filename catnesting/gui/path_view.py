@@ -78,6 +78,7 @@ class PathView(QGraphicsView):
     selection_changed = Signal(list)           # id выбранных контуров
     start_picked = Signal(int, float, float)   # номер траектории (в списке), точка на линии контура
     toggle_start = Signal()                    # горячая клавиша G
+    measure_off = Signal()                     # Esc в режиме рулетки — выйти из режима
     path_clicked = Signal(int)
     parts_moved = Signal(list, float, float)   # номера деталей, сдвиг (мм) в координатах листа
     nudge = Signal(float, float)               # стрелки: сдвиг выделенных деталей
@@ -727,6 +728,7 @@ class PathView(QGraphicsView):
         if e.key() == Qt.Key_Escape and self.mode == "measure":
             self._mpts, self._mhover = [], None
             self._meas_draw()
+            self.measure_off.emit()
             return
         if e.key() == Qt.Key_Escape and self._drag is not None:
             self._drag_cancel()

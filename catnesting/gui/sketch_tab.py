@@ -23,7 +23,7 @@ from ..core.layers import parse_layer
 from .sketch_panels import AlignPanel, CornersPanel
 from .sketch_props import PropBar
 from .sketch_ruler import Ruler
-from .sketch_icons import icon
+from .sketch_icons import bind, canvas_colors, icon, iconize, is_light, on_theme
 from .node_edit import NodeBar, NodeEditor, tool_cursor, tool_icon
 from ..sketch.dxf import write_dxf
 from ..sketch.model import (Entity, Sketch, arc_three_points, layer_color, layer_title, op_layer_name, rect_entity,
@@ -110,7 +110,8 @@ class SketchView(QGraphicsView):
         self.setResizeAnchor(QGraphicsView.NoAnchor)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setBackgroundBrush(QBrush(QColor(22, 24, 29)))
+        self.setBackgroundBrush(QBrush(QColor(*canvas_colors()["bg"])))
+        on_theme(self._retheme)
         self.setFrameShape(QFrame.NoFrame)
         self.setFocusPolicy(Qt.StrongFocus)
         self.tool = "select"
@@ -132,6 +133,7 @@ class SketchView(QGraphicsView):
         self._drag = None
         self._drag_snap = False
         self._mv = None                # перенос выбранного мышью в режиме «Выбор»
+        self._sc = None                # растягивание за маркер габаритной рамки
         self.clip: list = []           # буфер обмена эскиза (копии объектов)
         self.snap_note = ""
         self.mat_lookup = None         # callable(имя) -> Material | None (для заливки материалом)
@@ -197,6 +199,8 @@ class SketchView(QGraphicsView):
                 path.closeSubpath()
             selected = e.id in self.sel
             col = QColor(255, 140, 0) if selected else QColor(e.color if e.color else layer_color(e.layer))
+            if is_light() and not selected and col.lightness() > 120:          # на светлом поле светлые линии темнеем
+                col = col.darker(190)
             kind = parse_layer(e.layer).kind
             if off is not None and e.is_closed() and kind == "panel":
                 dim = QColor(col.red() // 2, col.green() // 2, col.blue() // 2)
@@ -234,6 +238,7 @@ class SketchView(QGraphicsView):
                 self._snaps += e.snap_points()
         self._draw_measure()
         self._draw_axes()
+        self._draw_handles()
         if self.tool == "node":
             self.ne.draw()
         self.sc.setSceneRect(QRectF(-self.gw, -self.gh, 2 * self.gw, 2 * self.gh))
@@ -327,10 +332,17 @@ class SketchView(QGraphicsView):
             d = self.sc.addEllipse(-3, -3, 6, 6, pen)
             d.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
 
+    def _retheme(self):
+        self.setBackgroundBrush(QBrush(QColor(*canvas_colors()["bg"])))
+        try:
+            self.rebuild()
+        except Exception:  # noqa: BLE001
+            self.viewport().update()
+
     def drawBackground(self, p, rect):
         super().drawBackground(p, rect)
         W, H = self.gw / 2.0, self.gh / 2.0
-        border = QPen(QColor(90, 96, 110), 0)
+        border = QPen(QColor(*canvas_colors()["border"]), 0)
         border.setCosmetic(True)
         p.setPen(border)
         p.setBrush(Qt.NoBrush)
@@ -340,7 +352,7 @@ class SketchView(QGraphicsView):
         step = self.grid
         while step * self._scale < 8:          # слишком мелкая сетка не рисуется
             step *= 5
-        pen = QPen(QColor(46, 50, 60), 0)
+        pen = QPen(QColor(*canvas_colors()["grid"]), 0)
         pen.setCosmetic(True)
         p.setPen(pen)
         n = int(W // step)
@@ -660,6 +672,13 @@ class SketchView(QGraphicsView):
         Shift — добавить/убрать; в пустом месте — рамка."""
         x, y = sp.x(), sp.y()
         shift = bool(mods & Qt.ShiftModifier)
+        hn = self._handle_at(sp)
+        if hn is not None:
+            if hn == "c":                                          # центр: взяться за него и переносить (с привязкой к чужим маркерам)
+                self._start_move(sp, grab=self._handle_pts()["c"])
+            else:
+                self._start_scale(hn, sp)
+            return
         stack = self._hit_stack(x, y)
         if not stack:
             self._box = (sp, sp)
@@ -680,13 +699,113 @@ class SketchView(QGraphicsView):
             return
         if not (gid <= self.sel):
             self.set_sel({hit.id})
-        # подготовка переноса: исходные копии выбранных + неподвижные точки привязки
+        self._start_move(sp)
+
+    @staticmethod
+    def _box9(b):
+        """9 точек габаритной рамки: углы, середины сторон, центр."""
+        x0, y0, x1, y1 = b
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        return [(x0, y0), (cx, y0), (x1, y0), (x0, cy), (cx, cy), (x1, cy), (x0, y1), (cx, y1), (x1, y1)]
+
+    def _start_move(self, sp, grab=None):
+        """Подготовка переноса: исходные копии выбранных + неподвижные точки привязки (узлы и 9 точек рамки каждого объекта)."""
         orig = {e.id: copy.deepcopy(e) for e in self.sk.entities if e.id in self.sel}
         static = []
         for e in self._visible_ents():
             if e.id not in self.sel:
                 static += e.snap_points()
-        self._mv = {"p0": (x, y), "orig": orig, "moved": False, "static": static, "px0": self.mapFromScene(sp)}
+                static += self._box9(e.bbox())
+        p0 = grab if grab is not None else (sp.x(), sp.y())
+        self._mv = {"p0": p0, "orig": orig, "moved": False, "static": static, "px0": self.mapFromScene(sp), "p00": (sp.x(), sp.y())}
+
+    # ---- маркеры габаритной рамки (как в CorelDRAW): 8 точек растягивания + центр
+    _OPP = {"tl": "br", "tc": "bc", "tr": "bl", "ml": "mr", "mr": "ml", "bl": "tr", "bc": "tc", "br": "tl"}
+    _HCUR = {"tl": Qt.SizeFDiagCursor, "br": Qt.SizeFDiagCursor, "tr": Qt.SizeBDiagCursor, "bl": Qt.SizeBDiagCursor,
+             "tc": Qt.SizeVerCursor, "bc": Qt.SizeVerCursor, "ml": Qt.SizeHorCursor, "mr": Qt.SizeHorCursor, "c": Qt.SizeAllCursor}
+
+    def _sel_box(self):
+        bs = [e.bbox() for e in self.sk.entities if e.id in self.sel]
+        if not bs:
+            return None
+        return min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs)
+
+    def _handle_pts(self):
+        from ..sketch.props import ANCHORS, anchor_point
+        b = self._sel_box()
+        if b is None:
+            return {}
+        return {a: anchor_point(b, a) for a in ANCHORS}
+
+    def _handle_at(self, sp):
+        if self.tool != "select" or self.mode3d or not self.sel:
+            return None
+        tol = 7.0 / max(self._scale, 1e-9)
+        best, bd = None, tol
+        for a, (hx, hy) in self._handle_pts().items():
+            d = math.hypot(hx - sp.x(), hy - sp.y())
+            if a == "c":
+                d *= 1.3                                           # центр — чуть менее «липкий», чтобы не мешал угловым на мелких деталях
+            if d < bd:
+                best, bd = a, d
+        return best
+
+    def _draw_handles(self):
+        if self.tool != "select" or self.mode3d or not self.sel:
+            return
+        for a, (x, y) in self._handle_pts().items():
+            if a == "c":
+                pen = QPen(QColor(120, 128, 142), 1.4)
+                pen.setCosmetic(True)
+                for (x0, y0, x1, y1) in ((-4, -4, 4, 4), (-4, 4, 4, -4)):
+                    ln = self.sc.addLine(x0, y0, x1, y1, pen)
+                    ln.setPos(x, y)
+                    ln.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+                    ln.setZValue(60)
+                continue
+            pen = QPen(QColor(20, 20, 20), 1.2)
+            pen.setCosmetic(True)
+            it = QGraphicsRectItem(-4, -4, 8, 8)
+            it.setPen(pen)
+            it.setBrush(QBrush(QColor(255, 255, 255)))
+            it.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+            it.setPos(x, y)
+            it.setZValue(60)
+            self.sc.addItem(it)
+
+    def _start_scale(self, name, sp):
+        pts = self._handle_pts()
+        b = self._sel_box()
+        orig = {e.id: copy.deepcopy(e) for e in self.sk.entities if e.id in self.sel}
+        self._sc = {"name": name, "orig": orig, "box": b, "h": pts[name], "a": pts[self._OPP[name]], "c": pts["c"],
+                    "moved": False, "px0": self.mapFromScene(sp)}
+
+    def _sc_update(self, sp, mods):
+        sc = self._sc
+        if not sc["moved"]:
+            d = self.mapFromScene(sp) - sc["px0"]
+            if abs(d.x()) + abs(d.y()) < 4:
+                return
+            sc["moved"] = True
+            self.sk.snapshot()
+        pt = self._snap(sp, False, False)
+        name = sc["name"]
+        ax, ay = sc["c"] if mods & Qt.ShiftModifier else sc["a"]         # Shift — масштаб от центра
+        hx, hy = sc["h"]
+        sx = (pt[0] - ax) / (hx - ax) if abs(hx - ax) > 1e-9 and name not in ("tc", "bc") else 1.0
+        sy = (pt[1] - ay) / (hy - ay) if abs(hy - ay) > 1e-9 and name not in ("ml", "mr") else 1.0
+        if name in ("tl", "tr", "bl", "br") and not (mods & Qt.AltModifier):   # угол — пропорционально, Alt — свободно
+            s = sx if abs(sx - 1) >= abs(sy - 1) else sy
+            sx = sy = s
+        sx, sy = max(sx, 0.001), max(sy, 0.001)
+        for i, e in enumerate(self.sk.entities):
+            o = sc["orig"].get(e.id)
+            if o is not None:
+                self.sk.entities[i] = copy.deepcopy(o)
+        self.sk.resize(set(sc["orig"]), sx, sy, ax, ay, snap=False)
+        self.rebuild()
+        b = self._sel_box()
+        self.status.emit(f"Растягивание: {sx * 100:.1f}% × {sy * 100:.1f}%   Ш {b[2] - b[0]:.2f}  В {b[3] - b[1]:.2f}   (угол — пропорционально, Alt — свободно, Shift — от центра)")
 
     def _mv_update(self, sp, mods):
         mv = self._mv
@@ -696,7 +815,7 @@ class SketchView(QGraphicsView):
                 return
             mv["moved"] = True
             self.sk.snapshot()
-        dx, dy = sp.x() - mv["p0"][0], sp.y() - mv["p0"][1]
+        dx, dy = sp.x() - mv["p00"][0], sp.y() - mv["p00"][1]
         if mods & Qt.ShiftModifier:                              # по оси
             if abs(dx) >= abs(dy):
                 dy = 0.0
@@ -706,8 +825,12 @@ class SketchView(QGraphicsView):
         moving = []
         for e in mv["orig"].values():
             moving += e.snap_points()
-            b = e.bbox()
-            moving += [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3]), ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)]
+            moving += self._box9(e.bbox())
+        bs = [e.bbox() for e in mv["orig"].values()]
+        if len(bs) > 1:                                                   # общая рамка выделения: её углы/середины/центр тоже липнут
+            moving += self._box9((min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs)))
+        if mv.get("p00") != mv["p0"]:                                     # взялись за центр: он и есть ведущая точка
+            moving = [mv["p0"]]
         best, bd = None, tol
         for mx, my in moving:
             for sx, sy in mv["static"]:
@@ -727,7 +850,7 @@ class SketchView(QGraphicsView):
                 ne.id = e.id
                 self.sk.entities[i] = ne
         self.rebuild()
-        self.status.emit(f"Сдвиг на ΔX {dx:.2f}  ΔY {dy:.2f}" + ("  (привязка к узлу)" if best is not None else ""))
+        self.status.emit(f"Сдвиг на ΔX {dx:.2f}  ΔY {dy:.2f}" + ("  (привязка к точке)" if best is not None else ""))
 
     def mouseMoveEvent(self, ev):
         if self._pan is not None:
@@ -748,9 +871,15 @@ class SketchView(QGraphicsView):
                 self.rebuild()
             return
         sp = self.mapToScene(ev.position().toPoint())
+        if self._sc is not None:
+            self._sc_update(sp, ev.modifiers())
+            return
         if self._mv is not None:
             self._mv_update(sp, ev.modifiers())
             return
+        if self.tool == "select" and self._box is None:
+            hn = self._handle_at(sp)
+            self.setCursor(self._HCUR[hn] if hn else Qt.ArrowCursor)
         pt = self._snap(sp, bool(ev.modifiers() & Qt.ShiftModifier), bool(ev.modifiers() & Qt.ControlModifier))
         self.cursor = pt
         if self.tool == "node" and self.ne.move(sp, ev.modifiers()):
@@ -777,6 +906,10 @@ class SketchView(QGraphicsView):
         if self._pan is not None:
             self._pan = None
             self.setCursor(Qt.ArrowCursor)
+            return
+        if ev.button() == Qt.LeftButton and self._sc is not None:
+            self._sc = None
+            self.rebuild()
             return
         if ev.button() == Qt.LeftButton and self._mv is not None:
             mv, self._mv = self._mv, None
@@ -1219,7 +1352,7 @@ class SketchTab(QWidget):
         top = QHBoxLayout()
         def ibtn(name, fn, tip, checkable=False, size=26):
             b = QToolButton()
-            b.setIcon(icon(name, size))
+            bind(b.setIcon, name, size)
             b.setIconSize(QSize(size, size))
             b.setToolTip(tip)
             b.setCheckable(checkable)
@@ -1245,17 +1378,6 @@ class SketchTab(QWidget):
         top.addSpacing(10)
         top.addWidget(b_dk)
         top.addStretch(1)
-        b_con = QPushButton("В конструктор →")
-        b_con.setToolTip("Отправить деталь в Конструктор (раздел в разработке)")
-        b_con.setFocusPolicy(Qt.NoFocus)
-        b_con.clicked.connect(self._send_constructor)
-        b_lay = QPushButton("В раскрой →")
-        b_lay.setObjectName("Primary")
-        b_lay.setToolTip("Добавить эскиз как деталь в список раскладки")
-        b_lay.setFocusPolicy(Qt.NoFocus)
-        b_lay.clicked.connect(self._send)
-        top.addWidget(b_con)
-        top.addWidget(b_lay)
         root.addLayout(top)
         self.props = PropBar(self)
         # всё остальное — плавающие панели вокруг холста (как в CorelDRAW): тянутся за заголовок, можно оторвать
@@ -1292,7 +1414,7 @@ class SketchTab(QWidget):
             if key in ("select", "node"):
                 continue
             b = QToolButton()
-            b.setIcon(icon(key, 28))
+            bind(b.setIcon, key, 28)
             b.setIconSize(QSize(28, 28))
             b.setCheckable(True)
             b.setAutoExclusive(True)
@@ -1326,7 +1448,7 @@ class SketchTab(QWidget):
                 ("mirror", self._xform_mirror, "<b>Отражение…</b><br>Зеркало по оси X, оси Y или по выбранной линии"),
                 ("size", self._xform_size, "<b>Размер…</b><br>Изменить размер выбранного (пропорционально)"))):
             b = QToolButton()
-            b.setIcon(icon(name, 28))
+            bind(b.setIcon, name, 28)
             b.setIconSize(QSize(28, 28))
             b.setToolTip(tip)
             b.setFocusPolicy(Qt.NoFocus)
@@ -1356,12 +1478,16 @@ class SketchTab(QWidget):
         centre.setContentsMargins(0, 0, 0, 0)
         self.node_bar = NodeBar(self.view.ne)
         self.node_bar.setVisible(False)
+        sp = self.node_bar.sizePolicy()
+        sp.setRetainSizeWhenHidden(True)                  # панель узлов не сдвигает холст при включении/выключении
+        self.node_bar.setSizePolicy(sp)
         self.ruler_h = Ruler(self.view, True)
         self.ruler_v = Ruler(self.view, False)
         self.corner = QLabel("мм")
         self.corner.setAlignment(Qt.AlignCenter)
         self.corner.setFixedSize(Ruler.SIZE, Ruler.SIZE)
-        self.corner.setStyleSheet("font-size:9px;color:#8a93a3;background:#1a1d24;")
+        self._corner_style()
+        on_theme(self._corner_style)
         centre.addWidget(self.node_bar, 0, 0, 1, 2)
         centre.addWidget(self.corner, 1, 0)
         centre.addWidget(self.ruler_h, 1, 1)
@@ -1421,7 +1547,25 @@ class SketchTab(QWidget):
         bl = QVBoxLayout(bot)
         bl.setContentsMargins(4, 2, 4, 2)
         bl.addLayout(low)
-        bl.addWidget(self.lb_status)
+        stat = QHBoxLayout()
+        stat.addWidget(self.lb_status, 1)
+        b_con = QPushButton("В конструктор")
+        b_con.setObjectName("SendBlue")
+        b_con.setToolTip("Отправить деталь в Конструктор (раздел в разработке)")
+        b_con.setFocusPolicy(Qt.NoFocus)
+        b_con.setMinimumHeight(34)
+        iconize(b_con, "to_constructor_white", 20)
+        b_con.clicked.connect(self._send_constructor)
+        b_lay = QPushButton("В раскрой")
+        b_lay.setObjectName("SendGreen")
+        b_lay.setToolTip("Добавить эскиз как деталь в список раскладки")
+        b_lay.setFocusPolicy(Qt.NoFocus)
+        b_lay.setMinimumHeight(34)
+        iconize(b_lay, "layout_dark", 20)
+        b_lay.clicked.connect(self._send)
+        stat.addWidget(b_con)
+        stat.addWidget(b_lay)
+        bl.addLayout(stat)
         # ---------------- док-панели
         def dock(title, name, widget, area, allowed=Qt.AllDockWidgetAreas):
             d = QDockWidget(title)
@@ -1467,6 +1611,10 @@ class SketchTab(QWidget):
             self._fitted = True
             self.view.fit()
         self._fill_materials(keep=True)
+
+    def _corner_style(self):
+        c = canvas_colors()
+        self.corner.setStyleSheet(f"font-size:9px;color:{c['corner_tx']};background:{c['corner_bg']};")
 
     def _dock_settings(self):
         return QSettings("Verstak", "sketch_panels")

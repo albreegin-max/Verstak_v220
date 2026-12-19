@@ -39,7 +39,7 @@ TEXTS = {
         "rm_file": "Выкинь файл", "rm_pos": "Выкинь позицию", "clear": "Всё под нож!",
         "open_proj": "Открыть проект", "save_proj": "Сохранить проект",
         "all_on": "Все в бой", "all_off": "Все по домам",
-        "run": "▶  ХРЕНАЧЬ РАСКЛАДКУ!", "run_tb": "▶ Хреначь раскладку!", "busy": "Хреначу…",
+        "run": "ХРЕНАЧЬ РАСКЛАДКУ!", "run_tb": "Хреначь раскладку!", "busy": "Хреначу…",
         "stop": "Хватит!", "stop_tb": "Хватит!",
         "dxf": "Слить в DXF", "svg": "Слить в SVG",
         "files_title": "Что будем кромсать", "parts_title": "Жертвы раскроя",
@@ -58,7 +58,7 @@ TEXTS = {
         "rm_file": "Удалить файл", "rm_pos": "Удалить позицию", "clear": "Очистить список",
         "open_proj": "Открыть проект", "save_proj": "Сохранить проект",
         "all_on": "Все вкл.", "all_off": "Все выкл.",
-        "run": "▶  ЗАПУСТИТЬ РАСКЛАДКУ", "run_tb": "▶ Запустить раскладку", "busy": "Идёт расчёт…",
+        "run": "ЗАПУСТИТЬ РАСКЛАДКУ", "run_tb": "Запустить раскладку", "busy": "Идёт расчёт…",
         "stop": "Стоп", "stop_tb": "Остановить",
         "dxf": "Сохранить DXF", "svg": "Сохранить SVG",
         "files_title": "Файлы", "parts_title": "Позиции деталей",
@@ -1196,7 +1196,7 @@ class MainWindow(QMainWindow):
         self.act_saveas.triggered.connect(lambda: self.save_project(True))
         add(self.act_save)
         head("РАСКЛАДКА")
-        self.act_run = QAction("▶ Запустить раскладку", self)
+        self.act_run = QAction("Запустить раскладку", self)
         self.act_run.setShortcut("F5")
         self.act_run.triggered.connect(self.run_nesting)
         add(self.act_run, True)
@@ -1204,7 +1204,7 @@ class MainWindow(QMainWindow):
         self.act_cancel.setEnabled(False)
         self.act_cancel.triggered.connect(self.cancel_nesting)
         add(self.act_cancel, True)
-        self.act_gocnc = QAction("▶ Программа ЧПУ", self)
+        self.act_gocnc = QAction("Программа ЧПУ", self)
         self.act_gocnc.setToolTip("Перейти на вкладку ЧПУ: станок, фрезы, траектории")
         self.act_gocnc.triggered.connect(self.go_cnc)
         add(self.act_gocnc, True)
@@ -1273,6 +1273,18 @@ class MainWindow(QMainWindow):
         add(self.act_tone)
         self._side_btns[self.act_run].setObjectName("PrimaryTool")
         self._side_btns[self.act_gocnc].setObjectName("DangerTool")
+        from .sketch_icons import iconize
+        for act, nm in ((self.act_add, "add_files"), (self.act_folder, "add_folder"), (self.act_clear, "clear"),
+                        (self.act_new, "new"), (self.act_open, "open_proj"), (self.act_save, "save"),
+                        (self.act_run, "play_dark"), (self.act_cancel, "stop"), (self.act_gocnc, "play_white"),
+                        (self.act_dxf, "dxf"), (self.act_svg, "svg"), (self.act_cnc, "gcode"), (self.act_report, "pdf"),
+                        (self.act_parts, "parts"), (self.act_sheet, "layout"), (self.act_fit, "fit"),
+                        (self.act_labels, "numbers"), (self.act_rot, "rot90"), (self.act_undo, "undo"),
+                        (self.act_redo, "redo"), (self.act_theme, "theme"), (self.act_tone, "tone")):
+            b = self._side_btns.get(act)
+            if b is not None:
+                b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+                iconize(b, nm, 20)
         tb.addWidget(side)
     def _build_left(self) -> QWidget:
         w = QWidget()
@@ -1294,7 +1306,9 @@ class MainWindow(QMainWindow):
         self.b_rmfile.clicked.connect(self.remove_file)
         self.b_clear = QPushButton("Очистить список")
         self.b_clear.clicked.connect(self.clear_all)
-        for b in (self.b_add, self.b_folder, self.b_rmfile, self.b_clear):
+        from .sketch_icons import iconize
+        for b, nm in ((self.b_add, "add_files"), (self.b_folder, "add_folder"), (self.b_rmfile, "remove"), (self.b_clear, "clear")):
+            iconize(b, nm, 18)
             row.addWidget(b)
         lay.addLayout(row)
 
@@ -1365,7 +1379,8 @@ class MainWindow(QMainWindow):
         self.b_on.clicked.connect(lambda: self._set_all(True))
         self.b_off = QPushButton("Все выкл.")
         self.b_off.clicked.connect(lambda: self._set_all(False))
-        for b in (self.b_rmpos, self.b_on, self.b_off):
+        for b, nm in ((self.b_rmpos, "remove"), (self.b_on, "all_on"), (self.b_off, "all_off")):
+            iconize(b, nm, 18)
             row.addWidget(b)
         lay.addLayout(row)
         krow = QHBoxLayout()
@@ -1393,14 +1408,16 @@ class MainWindow(QMainWindow):
         self.total_label = QLabel("")
         lay.addWidget(self.total_label)
         run_row = QHBoxLayout()
-        self.btn_run = QPushButton("▶  ЗАПУСТИТЬ РАСКЛАДКУ")
+        self.btn_run = QPushButton("ЗАПУСТИТЬ РАСКЛАДКУ")
         self.btn_run.setObjectName("RunButton")
         self.btn_run.setMinimumHeight(48)
+        iconize(self.btn_run, "play_dark", 24)
         self.btn_run.setCursor(Qt.PointingHandCursor)
         self.btn_run.clicked.connect(self.run_nesting)
         run_row.addWidget(self.btn_run, 3)
         self.btn_stop = QPushButton("Стоп")
         self.btn_stop.setMinimumHeight(48)
+        iconize(self.btn_stop, "stop", 22)
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.cancel_nesting)
         run_row.addWidget(self.btn_stop, 1)

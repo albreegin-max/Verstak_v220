@@ -1,12 +1,13 @@
 """Боковые панели рисовалки в духе CorelDRAW: «Углы» и «Выровнять и распределить»."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton, QRadioButton,
                                QToolButton, QVBoxLayout, QWidget)
 
 from ..sketch import arrange as A
 from ..sketch import corners as C
+from .sketch_icons import bind
 
 
 def _spin(v: float, lo: float = 0.0, hi: float = 5000.0, suffix: str = " мм", dec: int = 2) -> QDoubleSpinBox:
@@ -110,9 +111,10 @@ class AlignPanel(QWidget):
         for mode, text, tip in (("left", "⇤", "По левому краю"), ("hcenter", "↔", "По центру по горизонтали"), ("right", "⇥", "По правому краю"),
                                 ("top", "⤒", "По верхнему краю"), ("vcenter", "↕", "По центру по вертикали"), ("bottom", "⤓", "По нижнему краю")):
             b = QToolButton()
-            b.setText(text)
+            bind(b.setIcon, "al_" + mode, 26)
+            b.setIconSize(QSize(26, 26))
             b.setToolTip(tip)
-            b.setMinimumSize(34, 30)
+            b.setMinimumSize(40, 36)
             b.setFocusPolicy(Qt.NoFocus)
             b.clicked.connect(lambda _=False, m=mode: self._align(m))
             row.addWidget(b)
@@ -136,9 +138,10 @@ class AlignPanel(QWidget):
             for how, text, tip in (("min", "▏", "Равные шаги по левым/нижним краям"), ("center", "┃", "Равные шаги по центрам"),
                                    ("max", "▕", "Равные шаги по правым/верхним краям"), ("gap", "↔", "Равные промежутки между объектами")):
                 b = QToolButton()
-                b.setText(text)
+                bind(b.setIcon, f"di_{how}_{axis}", 26)
+                b.setIconSize(QSize(26, 26))
                 b.setToolTip(tip)
-                b.setMinimumSize(34, 28)
+                b.setMinimumSize(40, 36)
                 b.setFocusPolicy(Qt.NoFocus)
                 b.clicked.connect(lambda _=False, a=axis, h=how: self._dist(a, h))
                 r.addWidget(b)

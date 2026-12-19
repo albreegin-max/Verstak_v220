@@ -7,7 +7,7 @@ import math
 import time
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF, QTransform
 from PySide6.QtWidgets import QApplication, QCheckBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
@@ -38,6 +38,8 @@ def _wood(h: int, w: int) -> np.ndarray:
 
 
 class Canvas3D(QWidget):
+    measure_off = Signal()                     # Esc в режиме рулетки
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumHeight(260)
@@ -129,6 +131,7 @@ class Canvas3D(QWidget):
         if self.meas and e.key() == Qt.Key_Escape:
             self.m_pts, self.m_hover = [], None
             self.update()
+            self.measure_off.emit()
             return
         super().keyPressEvent(e)
 
@@ -304,30 +307,25 @@ class Canvas3D(QWidget):
         def to_scene(q):
             return q @ M.T + off
 
-        def segs(loops_sheet):
-            S0, S1, N = [], [], []
-            for q in loops_sheet:
-                nxt = np.roll(q, -1, axis=0)
-                dv = nxt - q
-                nrm = np.column_stack([-dv[:, 1], dv[:, 0]])                       # слева — воздух
-                ln = np.hypot(nrm[:, 0], nrm[:, 1])
-                ok = ln > 1e-9
-                S0.append(to_scene(q[ok]))
-                S1.append(to_scene(nxt[ok]))
-                N.append(nrm[ok] / ln[ok, None] @ M.T)
-            if not S0:
+        def scene_walls(w):
+            S0, S1, N, top = w
+            if not len(S0):
                 z = np.zeros((0, 2))
-                return z, z, z
-            return np.vstack(S0), np.vstack(S1), np.vstack(N)
+                return z, z, z, np.zeros(0)
+            return to_scene(S0), to_scene(S1), N @ M.T, top
 
         rect = np.array([[0, 0], [0, sol.height], [sol.width, sol.height], [sol.width, 0]], float)   # по часовой: воздух снаружи слева
         self.prep = {}
         for name, tol in (("hi", 0.0), ("lo", 0.5)):
-            lv = []
+            lv, lvl = [], []
             for L in sol.levels:
                 loops = [solidmod.simplify_loop(q, tol) if tol > 0 else q for q in L.loops]
-                lv.append({"z": L.z, "loops": [to_scene(q) for q in loops], "segs": segs(loops)})
-            self.prep[name] = {"levels": lv, "rect": to_scene(rect), "rect_segs": segs([rect])}
+                lvl.append((L.z, loops))
+            walls = solidmod.level_walls(lvl, sol.thickness)
+            for (z, loops), w in zip(lvl, walls):
+                lv.append({"z": z, "loops": [to_scene(q) for q in loops], "segs": scene_walls(w)})
+            rw = solidmod.level_walls([(0.0, [rect])], sol.thickness)[0]
+            self.prep[name] = {"levels": lv, "rect": to_scene(rect), "rect_segs": scene_walls(rw)}
         hi = self.prep["hi"]
         self.snap3 = Snap3D([(lv["z"], lv["loops"]) for lv in hi["levels"]], hi["rect"], sol.thickness)
         self.m_pts, self.m_hover = [], None
@@ -365,16 +363,20 @@ class Canvas3D(QWidget):
         return path
 
     def _walls(self, p, seg, z0, z1, busy):
-        S0, S1, N = seg
-        if len(S0) == 0 or z1 - z0 < 1e-6:
+        S0, S1, N = seg[:3]
+        Zt = seg[3] if len(seg) > 3 else None
+        if len(S0) == 0 or (Zt is None and z1 - z0 < 1e-6):
             return
         a, e = math.radians(self.az), math.radians(self.el)
         ca, sa, ce = math.cos(a), math.sin(a), math.cos(e)
         nyr = N[:, 0] * sa + N[:, 1] * ca
         vis = (-nyr * ce) > 1e-3
+        if Zt is not None:
+            vis &= (Zt - z0) > 1e-6                                   # у стенки есть высота (отверстие в выборке — только до дна выборки)
         if not vis.any():
             return
         idx = np.nonzero(vis)[0]
+        z1 = Zt[idx] if Zt is not None else z1
         x0, y0 = S0[idx, 0], S0[idx, 1]
         x1, y1 = S1[idx, 0], S1[idx, 1]
         ax, ay, yra = self._proj(x0, y0, z0)
@@ -422,7 +424,8 @@ class Canvas3D(QWidget):
                 p.setPen(Qt.NoPen)
                 p.setBrush(self._tex_brush(z))
                 p.drawPath(path)
-                p.setBrush(QColor(0, 0, 0, 70))
+                step = abs(z - prev["z"]) if prev else 9.0
+                p.setBrush(QColor(0, 0, 0, 70 if step >= 0.6 else 16))       # частые ступеньки профиля — почти без затемнения: выглядят гладким скосом
                 p.drawPath(path)
             self._walls(p, lv["segs"], z, T, busy)
             prev = lv
@@ -503,14 +506,15 @@ class View3D(QWidget):
             b = QPushButton(text)
             b.clicked.connect(lambda _=False, k=key: self.cv.preset(k))
             bar.addWidget(b)
-        from .sketch_icons import icon as _sk_icon
+        from .sketch_icons import iconize as _sk_icon
         self.btn_meas = QPushButton(" Рулетка")
-        self.btn_meas.setIcon(_sk_icon("measure", 20))
+        _sk_icon(self.btn_meas, "measure", 20)
         self.btn_meas.setCheckable(True)
         self.btn_meas.setToolTip("Рулетка: наведите курсор — точка липнет к вершине, середине ребра, ребру и поверхности (как в 3ds Max); "
                                  "кликните первую точку, ведите ко второй — между ними пунктир и размер; второй клик фиксирует.\n"
                                  "Alt+ЛКМ — вращать, пока включена рулетка. Esc — сбросить замер.")
         self.btn_meas.toggled.connect(lambda on: self.cv.set_measure(on))
+        self.cv.measure_off.connect(lambda: self.btn_meas.setChecked(False))
         bar.addWidget(self.btn_meas)
         self.chk_paths = QCheckBox("Траектории")
         self.chk_paths.toggled.connect(self._toggle_paths)

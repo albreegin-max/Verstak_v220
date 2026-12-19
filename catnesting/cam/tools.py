@@ -8,8 +8,8 @@ from dataclasses import asdict, dataclass, field, fields
 
 KINDS = {"straight": "Прямая", "spiral_up": "Спиральная позитивная", "spiral_down": "Спиральная негативная",
          "compression": "Компрессионная", "diamond_corn": "Алмазная «кукуруза»",
-         "v_bit": "V-образная", "roundover": "Фасонная с дугой", "ball": "Сферическая",
-         "profile": "Фасонная (в разработке)", "combo": "Комбинированная (в разработке)", "custom": "Свой профиль (из DXF)"}
+         "v_bit": "V-образная", "roundover": "Радиусная кромочная (устар.)", "ball": "Сферическая",
+         "profile": "Фасонная (в разработке)", "combo": "Комбинированная (в разработке)", "custom": "Фасонная (профиль из DXF)"}
 PROFILE_KINDS = ("v_bit", "roundover", "ball", "custom")                                           # фасонные: профиль режущей части не прямоугольный
 READY_KINDS = ("straight", "spiral_up", "spiral_down", "compression", "diamond_corn") + PROFILE_KINDS   # остальные — задел на будущее
 PLUNGE = {"direct": "Прямое врезание", "ramp": "Наклоном зигзагом", "helix": "По спирали (для отверстий)"}
@@ -40,6 +40,9 @@ class Tool:
     arc_r: float = 6.0                      # фасонная: радиус дуги, мм
     inner_d: float = 4.0                    # фасонная: внутренний диаметр (направляющая), мм
     rel_offset: float = 0.0                 # относительное смещение оси от кромки (по горизонтали): ось = D/2 (или d/2) + смещение + припуск
+    profile_src: list = field(default_factory=list)   # узлы редактора профиля [[ρ, h, R], …] — чтобы профиль можно было править
+    shank_d: float = 0.0                    # диаметр хвостовика, мм (для рисунка/проверки; 0 — не задан)
+    total_len: float = 0.0                  # общая длина фрезы, мм
     profile: list = field(default_factory=list)   # свой профиль: [[ρ, h], ...] вдоль сечения режущей части (из DXF)
     rel_inner: bool = False                 # смещение считать от внутреннего диаметра, а не от наружного
     clockwise: bool = False                 # направление вращения/обхода: False — против часовой (встречное)

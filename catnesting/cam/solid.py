@@ -244,7 +244,7 @@ def _levels_of(paths, thickness):
         zmin = min(zs)
         base_lvl = max(thickness + zmin, 0.0)
         r = p.tool.diameter / 2.0
-        steps = p.tool.profile_steps(16) if p.tool.is_profile else [(0.0, r)]     # фасонная: ступени профиля на разной высоте
+        steps = p.tool.profile_steps(24) if p.tool.is_profile else [(0.0, r)]     # фасонная: ступени профиля на разной высоте
         x = y = 0.0
         z = 50.0
         poly = []
@@ -290,3 +290,59 @@ def build_solid(width: float, height: float, thickness: float, paths: list, g: f
         loops = [q for q in loops if len(q) >= 3 and abs(loop_area(q)) > 0.05]
         levels.append(Level(float(z), loops))
     return Solid(float(width), float(height), thickness, g, levels)
+
+
+# ---------------------------------------------------------------- стенки для 3D-вида
+
+def _inside_many(P: np.ndarray, loops, chunk: int = 400) -> np.ndarray:
+    """Какие из точек P (m,2) лежат внутри области, заданной контурами (чётность пересечений луча по всем контурам)."""
+    m = len(P)
+    parity = np.zeros(m, bool)
+    for q in loops:
+        if len(q) < 3:
+            continue
+        px, py = q[:, 0][None, :], q[:, 1][None, :]
+        qx, qy = np.roll(q[:, 0], -1)[None, :], np.roll(q[:, 1], -1)[None, :]
+        for a in range(0, m, chunk):
+            x, y = P[a:a + chunk, 0][:, None], P[a:a + chunk, 1][:, None]
+            cond = (py > y) != (qy > y)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                xi = px + (y - py) * (qx - px) / (qy - py)
+            parity[a:a + chunk] ^= (np.count_nonzero(cond & (x < xi), axis=1) % 2).astype(bool)
+    return parity
+
+
+def level_walls(levels, T: float, eps: float = 0.3):
+    """Стенки уровней: для каждого уровня [(z, [контуры])] -> (S0, S1, N, top) — отрезки границы, единичные нормали в сторону воздуха
+    и высота верха каждой стенки. Стенка идёт вверх, пока снаружи (в воздухе) выше уже не открывается более широкая выборка:
+    сквозное отверстие внутри выборки — стенка только до дна выборки, а не до верха плиты."""
+    out = []
+    for k, (z, loops) in enumerate(levels):
+        S0, S1, N = [], [], []
+        for q in loops:
+            if len(q) < 2:
+                continue
+            nxt = np.roll(q, -1, axis=0)
+            dv = nxt - q
+            nrm = np.column_stack([-dv[:, 1], dv[:, 0]])
+            ln = np.hypot(nrm[:, 0], nrm[:, 1])
+            ok = ln > 1e-9
+            S0.append(q[ok])
+            S1.append(nxt[ok])
+            N.append(nrm[ok] / ln[ok, None])
+        if not S0:
+            zz = np.zeros((0, 2))
+            out.append((zz, zz, zz, np.zeros(0)))
+            continue
+        S0, S1, N = np.vstack(S0), np.vstack(S1), np.vstack(N)
+        top = np.full(len(S0), float(T))
+        pts = (S0 + S1) / 2.0 + N * eps
+        left = np.arange(len(S0))
+        for j in range(k + 1, len(levels)):
+            if not len(left):
+                break
+            ins = _inside_many(pts[left], levels[j][1])
+            top[left[ins]] = levels[j][0]
+            left = left[~ins]
+        out.append((S0, S1, N, top))
+    return out

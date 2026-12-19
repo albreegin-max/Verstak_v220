@@ -11,8 +11,8 @@ BLUE = QColor(110, 170, 255)
 S = 28
 
 
-def _pen(col=FG, w=1.8):
-    p = QPen(col, w)
+def _pen(col=None, w=1.8):
+    p = QPen(col or FG, w)
     p.setCapStyle(Qt.RoundCap)
     p.setJoinStyle(Qt.RoundJoin)
     return p
@@ -137,6 +137,53 @@ def _draw(name: str, p: QPainter):
         p.drawLine(QPointF(12, 14), QPointF(16, 14))
         _dot(p, 12, 14, r=1.6)
         _dot(p, 16, 14, r=1.6)
+    elif name.startswith("al_"):                 # выравнивание: опорная линия и две полосы (как в CorelDRAW)
+        mode = name[3:]
+        horiz = mode in ("left", "hcenter", "right")
+        p.save()
+        if not horiz:                            # вертикальные варианты — тот же рисунок, повёрнутый на 90°
+            p.translate(S, 0)
+            p.rotate(90)
+            mode = {"top": "left", "vcenter": "hcenter", "bottom": "right"}[mode]
+        bars = [(8, 15), (16, 9)]                # (смещение по оси, длина) двух полос
+        if mode == "left":
+            ref = 5
+            rects = [QRectF(ref + 1, 6, 16, 6), QRectF(ref + 1, 16, 9, 6)]
+        elif mode == "right":
+            ref = 23
+            rects = [QRectF(ref - 17, 6, 16, 6), QRectF(ref - 10, 16, 9, 6)]
+        else:
+            ref = 14
+            rects = [QRectF(ref - 8, 6, 16, 6), QRectF(ref - 4.5, 16, 9, 6)]
+        p.setPen(_pen(FG, 1.4))
+        p.setBrush(QBrush(QColor(110, 150, 215)))
+        for r in rects:
+            p.drawRect(r)
+        p.setPen(_pen(ACC, 2.2))
+        p.drawLine(QPointF(ref, 3), QPointF(ref, 25))
+        p.restore()
+    elif name.startswith("di_"):                 # распределение: три объекта и маркеры (края / центры / промежутки)
+        kind, axis = name[3:].split("_")
+        p.save()
+        if axis == "y":
+            p.translate(S, 0)
+            p.rotate(90)
+        boxes = [QRectF(3, 8, 5, 12), QRectF(11.5, 5, 5, 18), QRectF(20, 10, 5, 8)]
+        p.setPen(_pen(FG, 1.4))
+        p.setBrush(QBrush(QColor(110, 150, 215)))
+        for b in boxes:
+            p.drawRect(b)
+        p.setPen(_pen(ACC, 1.8))
+        if kind in ("min", "center", "max"):
+            for b in boxes:
+                x = b.left() if kind == "min" else (b.center().x() if kind == "center" else b.right())
+                p.drawLine(QPointF(x, 2), QPointF(x, 26))
+        else:                                    # равные промежутки: две стрелки между объектами
+            for x0, x1 in ((boxes[0].right(), boxes[1].left()), (boxes[1].right(), boxes[2].left())):
+                p.drawLine(QPointF(x0 + 0.6, 14), QPointF(x1 - 0.6, 14))
+                p.drawLine(QPointF(x0 + 0.6, 12), QPointF(x0 + 0.6, 16))
+                p.drawLine(QPointF(x1 - 0.6, 12), QPointF(x1 - 0.6, 16))
+        p.restore()
     elif name == "measure":                      # жёлтая рулетка (строительная): корпус, катушка и выдвинутая лента с делениями
         Y = QColor(255, 205, 40)
         D = QColor(60, 48, 10)
@@ -190,8 +237,71 @@ def _draw(name: str, p: QPainter):
         p.drawEllipse(QPointF(14, 14), 10, 10)
         p.drawLine(QPointF(14, 13), QPointF(14, 20))
         _dot(p, 14, 9, FG, 1.4)
+    elif _app_draw(name, p):
+        pass
     else:                                                     # запасной значок
         p.drawRect(QRectF(5.5, 5.5, 17, 17))
+
+
+def _app_draw(name, p) -> bool:
+    from . import app_icons
+    return app_icons.draw(name, p)
+
+
+def iconize(btn, name: str, size: int = 20):
+    """Значок на кнопку (QPushButton/QToolButton) с подстройкой под тему."""
+    from PySide6.QtCore import QSize
+    btn.setIconSize(QSize(size, size))
+    bind(btn.setIcon, name, size)
+
+
+_BIND: list = []
+_HOOKS: list = []
+_LIGHT = False
+
+
+def is_light() -> bool:
+    return _LIGHT
+
+
+def on_theme(fn):
+    """fn() вызывается после каждой смены темы (холсты и линейки перекрашиваются)."""
+    _HOOKS.append(fn)
+
+
+def canvas_colors() -> dict:
+    """Цвета рабочего поля «Эскизов» для текущей темы."""
+    if _LIGHT:
+        return dict(bg=(247, 248, 250), border=(150, 156, 168), grid=(222, 226, 233), ruler_bg=(236, 239, 244),
+                    ruler_tx=(70, 78, 92), ruler_ln=(120, 128, 142), corner_tx="#5a6270", corner_bg="#eceff4")
+    return dict(bg=(22, 24, 29), border=(90, 96, 110), grid=(46, 50, 60), ruler_bg=(26, 29, 36),
+                ruler_tx=(150, 158, 172), ruler_ln=(110, 118, 132), corner_tx="#8a93a3", corner_bg="#1a1d24")
+
+
+def set_light(light: bool):
+    """Тема сменилась: контур значков — тёмный на светлой теме, светлый на тёмной; все привязанные значки перерисовываются."""
+    global FG, _LIGHT
+    _LIGHT = light
+    FG = QColor(52, 60, 76) if light else QColor(214, 222, 235)
+    alive = []
+    for setter, name, size in _BIND:
+        try:
+            setter(icon(name, size))
+            alive.append((setter, name, size))
+        except RuntimeError:                                  # виджет уже удалён
+            pass
+    _BIND[:] = alive
+    for fn in list(_HOOKS):
+        try:
+            fn()
+        except RuntimeError:
+            _HOOKS.remove(fn)
+
+
+def bind(setter, name: str, size: int = S):
+    """setter(icon) сейчас и при каждой смене темы: bind(btn.setIcon, "save", 24)."""
+    setter(icon(name, size))
+    _BIND.append((setter, name, size))
 
 
 def icon(name: str, size: int = S) -> QIcon:
@@ -200,7 +310,20 @@ def icon(name: str, size: int = S) -> QIcon:
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing, True)
     p.scale(2 * size / S, 2 * size / S)
-    _draw(name, p)
+    global FG, ACC
+    tint = None
+    for suf, col in (("_dark", QColor(24, 28, 36)), ("_white", QColor(255, 255, 255))):
+        if name.endswith(suf) and name not in ("play_dark", "play_white"):
+            name, tint = name[:-len(suf)], col
+    if tint is not None:                                      # значок на цветной кнопке: весь контур одним цветом
+        old = FG, ACC
+        FG = ACC = tint
+        try:
+            _draw(name, p)
+        finally:
+            FG, ACC = old
+    else:
+        _draw(name, p)
     p.end()
     pm.setDevicePixelRatio(2.0)
     return QIcon(pm)

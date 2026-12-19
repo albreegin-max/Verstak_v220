@@ -17,6 +17,7 @@ from ..cam.preflight import check as preflight_check, format_issues, problem_set
 from ..cam.paths import ORDERS, detach_part, OPS, order_loops, PLUNGE_NAME, PLUNGE_SYMBOL, SIDES, CamPath, default_path, extract_loops, path_warnings, paths_program, sheet_signature
 from .path_view import PathView
 from .widgets import Section
+from .sketch_icons import iconize as _iconize
 
 
 def kind_pixmap(kind: str, size: int = 56) -> QPixmap:
@@ -197,6 +198,8 @@ class ToolDialog(QDialog):
         self.group.setCurrentText(t.group)
         self.kind = QComboBox()
         for k, v in KINDS.items():
+            if k in ("roundover", "profile", "combo") and k != t.kind:      # устаревшие/недоделанные типы не предлагаем: фасонные — только из DXF
+                continue
             self.kind.addItem(v, k)
         self.kind.setCurrentIndex(max(0, self.kind.findData(t.kind)))
         self.machine = QComboBox()
@@ -242,7 +245,13 @@ class ToolDialog(QDialog):
         self.rel.setToolTip("Относительное смещение оси фрезы от кромки детали по горизонтали. Ось = радиус (D/2) + смещение + припуск траектории.\n"
                             "Например, у фрезы D22 с концевиком 7,8 мм смещение −7,8 ставит концевик ровно на кромку — припуск каждый раз вводить не нужно.")
         self._profile = [list(map(float, q)) for q in (t.profile or [])]
-        self.btn_prof = QPushButton("Загрузить профиль из DXF…")
+        self._src = [list(map(float, q)) for q in (getattr(t, "profile_src", None) or [])]
+        self._shank = float(getattr(t, "shank_d", 0.0) or 0.0)
+        self._total = float(getattr(t, "total_len", 0.0) or 0.0)
+        self.btn_draw = QPushButton("Нарисовать профиль в редакторе…")
+        self.btn_draw.setToolTip("Редактор сечения режущей части: точки на сетке, дуги, предпросмотр силуэта, результата реза и объёма.")
+        self.btn_draw.clicked.connect(self._draw_profile)
+        self.btn_prof = QPushButton("Или загрузить профиль из DXF…")
         self.btn_prof.setToolTip("Чертёж сечения режущей части: ось фрезы — вертикаль X=0, кончик — Y=0.\n"
                                  "Можно нарисовать одну сторону или обе, линией или замкнутым контуром (из Corel, Базис, ArtCAM, рисовалки).")
         self.btn_prof.clicked.connect(self._load_profile)
@@ -267,7 +276,8 @@ class ToolDialog(QDialog):
         self.lb_ready = QLabel("Этот тип пока не рабочий: параметры сохраняются, траектории по нему не строятся.")
         self.lb_ready.setWordWrap(True)
         f.addRow(self.lb_ready)
-        f.addRow("Профиль", self.btn_prof)
+        f.addRow("Профиль", self.btn_draw)
+        f.addRow("", self.btn_prof)
         f.addRow("", self.lb_prof)
         f.addRow("Диаметр", self.dia)
         f.addRow("Рабочая длина", self.cutlen)
@@ -340,9 +350,27 @@ class ToolDialog(QDialog):
             self.name.setText("Свой профиль " + os.path.splitext(os.path.basename(path))[0])
         self._kind_changed()
 
+    def _draw_profile(self):
+        from ..cam import profile_edit as pe
+        from .profile_editor import ProfileEditor
+        D = self.dia.value() if len(self._profile) < 2 else 2 * max(r for r, _h in self._profile)
+        H = max([self.cutlen.value()] + [h for _r, h in self._profile] + [1.0])
+        nodes = self._src or (pe.nodes_from_profile(self._profile) if len(self._profile) >= 2 else pe.default_nodes(D, H))
+        dlg = ProfileEditor(nodes, D, H, self._shank, self._total, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        r = dlg.get()
+        self._src, self._profile = r["nodes"], r["profile"]
+        self._shank, self._total = r["shank"], r["total"]
+        self.dia.setValue(r["D"])
+        self.cutlen.setValue(max(r["H"], 1.0))
+        if self.name.text().strip() in ("", "Фреза 8 мм", "Свой профиль"):
+            self.name.setText(f"Фасонная Ø{r['D']:g}")
+        self._kind_changed()
+
     def _prof_info(self):
         if len(self._profile) < 2:
-            self.lb_prof.setText("<span style='color:#e8a33d'>Профиль не загружен — загрузите DXF с сечением режущей части.</span>")
+            self.lb_prof.setText("<span style='color:#e8a33d'>Профиль не задан — нарисуйте его в редакторе или загрузите DXF с сечением.</span>")
             return
         R = max(r for r, _h in self._profile)
         H = max(h for _r, h in self._profile)
@@ -354,6 +382,7 @@ class ToolDialog(QDialog):
         self.lb_ready.setVisible(k not in READY_KINDS)
         prof = k in PROFILE_KINDS
         self._row_vis(self.cutlen, not prof)
+        self._row_vis(self.btn_draw, k == "custom")
         self._row_vis(self.btn_prof, k == "custom")
         self._row_vis(self.lb_prof, k == "custom")
         self.dia.setEnabled(k != "custom" or len(self._profile) < 2)
@@ -375,7 +404,7 @@ class ToolDialog(QDialog):
 
     def _ok(self):
         if self.kind.currentData() == "custom" and len(self._profile) < 2:
-            QMessageBox.warning(self, "Фреза", "Для своей фрезы загрузите профиль из DXF.")
+            QMessageBox.warning(self, "Фреза", "Для фасонной фрезы нарисуйте профиль в редакторе или загрузите его из DXF.")
             return
         self.accept()
 
@@ -389,6 +418,8 @@ class ToolDialog(QDialog):
         t.angle, t.arc_r, t.inner_d = self.angle_v.value(), self.arc_r.value(), self.inner_d.value()
         t.rel_offset, t.rel_inner = self.rel.value(), self.rel_inner.isChecked()
         t.profile = [list(q) for q in self._profile] if t.kind == "custom" else []
+        t.profile_src = [list(q) for q in self._src] if t.kind == "custom" else []
+        t.shank_d, t.total_len = (self._shank, self._total) if t.kind == "custom" else (0.0, 0.0)
         if t.is_profile:
             t.cut_length = max(t.cut_len_calc, t.cut_length)
         t.machine = self.machine.currentData() or ""
@@ -752,7 +783,8 @@ class MachinePage(QWidget):
         left.setFixedWidth(340)
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
-        self.btn_make = QPushButton("▶  Создать траектории")
+        self.btn_make = QPushButton("Создать траектории")
+        _iconize(self.btn_make, "make_paths", 18)
         self.btn_make.setObjectName("DangerBtn")
         self.btn_make.setMinimumHeight(48)
         self.btn_make.clicked.connect(self._make)
@@ -790,15 +822,17 @@ class MachinePage(QWidget):
         self.cb_selmode.currentIndexChanged.connect(lambda *_: self.view.set_select_mode(self.cb_selmode.currentData()))
         bar.addWidget(self.cb_selmode)
         b_all = QPushButton("Выбрать всё")
+        _iconize(b_all, "select_all", 18)
         b_all.clicked.connect(self._select_all)
         self.btn_start = QPushButton("Точка врезания (G)")
+        _iconize(self.btn_start, "start_pt", 18)
         self.btn_start.setCheckable(True)
         self.btn_start.setToolTip("Клавиша G: затем кликните на векторе траектории — врезание начнётся в этой точке (по умолчанию липнет только к внешним контурам; Ctrl — и к внутренним; Shift — к середине прямого отрезка; Alt — к углам, четвертям сторон и окружностей). Esc — выход.")
         b_fit = QPushButton("Показать всё")
+        _iconize(b_fit, "fit", 18)
         b_fit.clicked.connect(lambda: self.view.fit())
-        from .sketch_icons import icon as _sk_icon
-        self.btn_meas = QPushButton(" Рулетка")
-        self.btn_meas.setIcon(_sk_icon("measure", 20))
+        self.btn_meas = QPushButton("Рулетка")
+        _iconize(self.btn_meas, "measure", 20)
         self.btn_meas.setCheckable(True)
         self.btn_meas.setToolTip("Рулетка: наведите курсор — точка липнет к вершинам, серединам и рёбрам контуров и углам листа;\n"
                                  "клик — первая точка, ведите ко второй (пунктир и размер), второй клик фиксирует. Esc — сбросить.")
@@ -815,6 +849,9 @@ class MachinePage(QWidget):
         self._undo: list = []
         self.btn_start.toggled.connect(self._start_mode)
         self.view.toggle_start.connect(lambda: self.btn_start.setChecked(not self.btn_start.isChecked()))
+        self.view.measure_off.connect(lambda: self.btn_meas.setChecked(False))
+        from PySide6.QtGui import QKeySequence, QShortcut
+        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self._esc_tools, context=Qt.WidgetWithChildrenShortcut)
         self.view.start_picked.connect(self._start_picked)
         from PySide6.QtWidgets import QTabWidget
         from .view3d import View3D
@@ -867,33 +904,41 @@ class MachinePage(QWidget):
             row.addWidget(b)
         right.addLayout(row)
         b_sort = QPushButton("Сортировать…")
+        _iconize(b_sort, "sort", 18)
         b_sort.setToolTip("Быстро упорядочить список: сначала сверление и внутренние, потом внешние; по фрезам; деталь за деталью.")
         b_sort.clicked.connect(self._sort_menu)
         right.addWidget(b_sort)
         b_clear = QPushButton("Очистить список траекторий")
+        _iconize(b_clear, "clear", 18)
         b_clear.clicked.connect(self._clear_paths)
         right.addWidget(b_clear)
-        b_apart = QPushButton("✂  Вырезать отдельно")
+        b_apart = QPushButton("Вырезать отдельно")
+        _iconize(b_apart, "cut", 18)
         b_apart.setToolTip("Выделите деталь на листе: появится отдельный лист этого станка с одной деталью у нуля стола и её траекториями.")
         b_apart.clicked.connect(self._cut_apart)
         right.addWidget(b_apart)
-        b_move = QPushButton("↔  Сдвинуть деталь…")
+        b_move = QPushButton("Сдвинуть деталь…")
+        _iconize(b_move, "move_part", 18)
         b_move.setToolTip("Выделите деталь (или её контур) и задайте сдвиг по осям станка X и Y, мм. Траектории и точки врезания переедут вместе с ней.\nВ раскладке деталь не меняется — только в программе станка.")
         b_move.clicked.connect(self._move_part)
         right.addWidget(b_move)
-        b_map = QPushButton("📂  Загрузить DXF-карту раскроя…")
+        b_map = QPushButton("Загрузить DXF-карту раскроя…")
+        _iconize(b_map, "map", 18)
         b_map.setToolTip("Готовый DXF (сохранённый «Верстаком»: слои SHEET, CUT_OUTER, CUT_INNER…) сразу попадает на вкладку ЧПУ отдельным листом — без раскладки.\nРазмер листа берётся из рамки SHEET.")
         b_map.clicked.connect(self._load_cut_map)
         right.addWidget(b_map)
         self.btn_unextra = QPushButton("Убрать отдельный лист")
+        _iconize(self.btn_unextra, "remove", 18)
         self.btn_unextra.setEnabled(False)
         self.btn_unextra.clicked.connect(self._remove_extra)
         right.addWidget(self.btn_unextra)
-        self.btn_check = QPushButton("✔ Проверить перед G-кодом")
+        self.btn_check = QPushButton("Проверить перед G-кодом")
+        _iconize(self.btn_check, "check_ok", 18)
         self.btn_check.setToolTip("Предупреждения: выход за поле, глубина, фреза не помещается, дубли и т. п. Ничего не блокирует.")
         self.btn_check.clicked.connect(self._show_checks)
         right.addWidget(self.btn_check)
         self.btn_save = QPushButton("Сохранить G-код…")
+        _iconize(self.btn_save, "save", 18)
         self.btn_save.clicked.connect(self._save_program)
         right.addWidget(self.btn_save)
         w = QWidget()
@@ -1060,7 +1105,7 @@ class MachinePage(QWidget):
                 it.setData(Qt.UserRole, self.tools.index(t))
                 it.setIcon(kind_icon(t.kind, 36, t.profile))
         if g == "Фасонные":                                       # своя фасонная фреза рисуется во вкладке «Эскиз» — позже
-            it = QListWidgetItem("＋ Создать свою фрезу…  (профиль из DXF)")
+            it = QListWidgetItem("＋ Создать фасонную фрезу… (редактор профиля)")
             it.setData(Qt.UserRole, -2)
             self.lst_tools.addItem(it)
         from ..cam.tools import suggest_tools
@@ -1847,6 +1892,13 @@ class MachinePage(QWidget):
         for k in sorted(ks, reverse=True):
             del lst[k]
         self._refresh_view(select=[])
+
+    def _esc_tools(self):
+        """Esc из любого места вкладки: выйти из рулетки / режима точки врезания."""
+        if self.btn_meas.isChecked():
+            self.btn_meas.setChecked(False)
+        elif self.btn_start.isChecked():
+            self.btn_start.setChecked(False)
 
     def _meas_mode(self, on: bool):
         if on and self.btn_start.isChecked():

@@ -409,13 +409,14 @@ class Sketch:
             out.append(ne)
         return out
 
-    def resize(self, ids, sx: float, sy: float, cx: float, cy: float) -> int:
+    def resize(self, ids, sx: float, sy: float, cx: float, cy: float, snap: bool = True) -> int:
         """Масштаб по осям (sx, sy) вокруг точки (cx, cy). Равный масштаб — обычное преобразование; разный — окружности,
         дуги и кривые превращаются в ломаные (допуск 0.02 мм), потому что иначе форма не сохранится."""
         ids = set(ids)
         if not any(e.id in ids for e in self.entities):
             return 0
-        self.snapshot()
+        if snap:
+            self.snapshot()
         n = 0
         for i, e in enumerate(self.entities):
             if e.id not in ids:

@@ -104,6 +104,10 @@ QPushButton:default { border: 1px solid @accent; }
 QPushButton#RunButton { border: 1px solid @accent; color: @onacc; font-size: 14px; font-weight: 500; border-radius: 12px;
     background: @accent; }
 QPushButton#RunButton:hover { background: @accent2; }
+QPushButton#SendGreen { background: @accent; border: 1px solid @accent; color: @onacc; font-weight: 500; padding: 6px 22px; }
+QPushButton#SendGreen:hover { background: @accent2; }
+QPushButton#SendBlue { background: #2f7de1; border: 1px solid #2f7de1; color: #ffffff; font-weight: 500; padding: 6px 22px; }
+QPushButton#SendBlue:hover { background: #4a92f0; }
 QPushButton#RunButton:disabled { background: transparent; border: 1px solid @border; color: @sub; }
 
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox { background: transparent; border: 1px solid @border; border-radius: 8px;
@@ -282,6 +286,8 @@ def apply_theme(app, mode: str = "auto") -> dict:
         if isinstance(t[k], str):
             qss = qss.replace("@" + k, t[k])
     app.setStyleSheet(qss)
+    from . import sketch_icons
+    sketch_icons.set_light(light)
     out = dict(t)
     out["light"] = light
     return out

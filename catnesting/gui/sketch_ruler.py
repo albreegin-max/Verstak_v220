@@ -17,6 +17,9 @@ def _nice(step_min: float) -> float:
     return 10 * e
 
 
+from .sketch_icons import canvas_colors, on_theme
+
+
 class Ruler(QWidget):
     SIZE = 20
 
@@ -30,10 +33,12 @@ class Ruler(QWidget):
             self.setFixedWidth(self.SIZE)
         self.cursor_mm = None
         view.viewChanged.connect(self.update)
+        on_theme(self.update)
 
     def paintEvent(self, _ev):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(26, 29, 36))
+        cc = canvas_colors()
+        p.fillRect(self.rect(), QColor(*cc["ruler_bg"]))
         if self.view.mode3d:
             return
         v = self.view
@@ -50,7 +55,7 @@ class Ruler(QWidget):
         font = p.font()
         font.setPixelSize(9)
         p.setFont(font)
-        txt, line = QColor(150, 158, 172), QPen(QColor(110, 118, 132))
+        txt, line = QColor(*cc["ruler_tx"]), QPen(QColor(*cc["ruler_ln"]))
         p.setPen(line)
         k = math.floor(lo / step)
         while k * step <= hi:
