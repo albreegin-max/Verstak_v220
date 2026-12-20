@@ -33,11 +33,14 @@ class Solid:
     thickness: float
     g: float
     levels: list                  # по возрастанию z
+    relief: object = None         # cam.relief.Relief — гладкий рельеф от фасонных фрез (или None)
+    rquads: object = None         # четырёхугольники рельефа (n,4,3), уже без попавших в воздух/выборки прямых фрез
 
     def stats(self) -> str:
         n = sum(len(l.loops) for l in self.levels)
         v = sum(len(q) for l in self.levels for q in l.loops)
-        return f"уровней {len(self.levels)} · контуров {n} · точек {v}"
+        r = f" · рельеф {len(self.rquads)} граней" if self.rquads is not None and len(self.rquads) else ""
+        return f"уровней {len(self.levels)} · контуров {n} · точек {v}{r}"
 
 
 # ---------------------------------------------------------------- поле расстояния
@@ -235,7 +238,7 @@ def _levels_of(paths, thickness):
     """{уровень дна: [ломаные оси фрезы с радиусом]} по рабочим ходам на конечной глубине каждой траектории."""
     res: dict = {}
     for p in paths:
-        if not p.enabled:
+        if not p.enabled or p.tool.is_profile:                              # фасонные — гладкий рельеф (cam.relief)
             continue
         moves = path_moves(p)
         zs = [m.z for m in moves if m.kind == "feed" and m.z is not None]
@@ -289,7 +292,28 @@ def build_solid(width: float, height: float, thickness: float, paths: list, g: f
         loops = [simplify_loop(q, tol) for q in iso_loops(edge, g)]
         loops = [q for q in loops if len(q) >= 3 and abs(loop_area(q)) > 0.05]
         levels.append(Level(float(z), loops))
-    return Solid(float(width), float(height), thickness, g, levels)
+    sol = Solid(float(width), float(height), thickness, g, levels)
+    try:
+        from .relief import build_relief
+        rel = build_relief(width, height, thickness, paths)
+    except Exception:                                                        # рельеф — украшение: сбой не должен ронять вид
+        rel = None
+    if rel is not None:
+        Q = rel.quads()
+        if len(Q) and levels:                                                # грани внутри более глубоких прямых вырезов не рисуем
+            C = Q[:, :, :2].mean(1)
+            zc = Q[:, :, 2].mean(1)
+            keep = np.ones(len(Q), bool)
+            for lv in levels:
+                if not lv.loops:
+                    continue
+                m = keep & (zc > lv.z + 0.01)
+                if m.any():
+                    idx = np.nonzero(m)[0]
+                    keep[idx[_inside_many(C[idx], lv.loops)]] = False
+            Q = Q[keep]
+        sol.relief, sol.rquads = rel, Q
+    return sol
 
 
 # ---------------------------------------------------------------- стенки для 3D-вида

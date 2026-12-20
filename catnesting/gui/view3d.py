@@ -326,6 +326,16 @@ class Canvas3D(QWidget):
                 lv.append({"z": z, "loops": [to_scene(q) for q in loops], "segs": scene_walls(w)})
             rw = solidmod.level_walls([(0.0, [rect])], sol.thickness)[0]
             self.prep[name] = {"levels": lv, "rect": to_scene(rect), "rect_segs": scene_walls(rw)}
+        self.rel = None
+        rq = getattr(sol, "rquads", None)
+        if rq is not None and len(rq):
+            Q = np.array(rq, float)
+            xy = to_scene(Q[:, :, :2].reshape(-1, 2)).reshape(-1, 4, 2)
+            Q = np.concatenate([xy, Q[:, :, 2:3]], axis=2)
+            n = np.cross(Q[:, 1] - Q[:, 0], Q[:, 3] - Q[:, 0]) + np.cross(Q[:, 2] - Q[:, 1], Q[:, 2] - Q[:, 3])
+            n *= np.where(n[:, 2:3] < 0, -1.0, 1.0)
+            n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
+            self.rel = {"Q": Q, "N": n, "C": Q.mean(1)}
         hi = self.prep["hi"]
         self.snap3 = Snap3D([(lv["z"], lv["loops"]) for lv in hi["levels"]], hi["rect"], sol.thickness)
         self.m_pts, self.m_hover = [], None
@@ -437,6 +447,45 @@ class Canvas3D(QWidget):
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(QColor(60, 42, 24, 150), 1))
         p.drawPath(path)
+        self._paint_relief(p, busy)
+
+    def _paint_relief(self, p, busy):
+        """Гладкий рельеф фасонных фрез: сетка граней, дальние — первыми, затенение по нормали."""
+        R = getattr(self, "rel", None)
+        if not R:
+            return
+        Q, N, C = R["Q"], R["N"], R["C"]
+        idx = np.arange(len(Q))
+        if busy and len(idx) > 6000:
+            idx = idx[:: int(math.ceil(len(idx) / 6000))]
+        X, Y, yr = self._proj(Q[idx, :, 0], Q[idx, :, 1], Q[idx, :, 2])
+        W, H = self.width(), self.height()
+        on = (X.max(1) > -20) & (X.min(1) < W + 20) & (Y.max(1) > -20) & (Y.min(1) < H + 20)
+        idx, X, Y, yr = idx[on], X[on], Y[on], yr[on]
+        if not len(idx):
+            return
+        order = np.argsort(-yr.mean(1))
+        light = np.array([-0.35, -0.45, 0.82])
+        light /= np.linalg.norm(light)
+        a, e = math.radians(self.az), math.radians(self.el)          # свет едет вместе с камерой (как у стенок)
+        lx = light[0] * math.cos(-a) - light[1] * math.sin(-a)
+        ly = light[0] * math.sin(-a) + light[1] * math.cos(-a)
+        d = np.clip(N[idx, 0] * lx + N[idx, 1] * ly + N[idx, 2] * light[2], 0.0, 1.0)
+        bins = np.minimum((d * 23.99).astype(int), 23)
+        base = (176, 134, 82)
+        cols = []
+        for q in range(24):
+            sh = 0.42 + 0.62 * (q + 0.5) / 24.0
+            cols.append(QColor(*[min(255, int(c * sh)) for c in base]))
+        p.setRenderHint(QPainter.Antialiasing, False)
+        last = -1
+        for j in order.tolist():
+            q = int(bins[j])
+            if q != last:
+                p.setBrush(QBrush(cols[q]))
+                p.setPen(QPen(cols[q], 0.8))
+                last = q
+            p.drawPolygon(QPolygonF([QPointF(X[j, k], Y[j, k]) for k in range(4)]))
 
     def _rulers(self, p, m, x0, y0, x1, y1, txt, sub):
         fx, fy = vm.flips(m)

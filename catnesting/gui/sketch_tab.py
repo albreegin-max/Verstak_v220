@@ -188,7 +188,7 @@ class SketchView(QGraphicsView):
         zi = 0
         for e in self.sk.entities:
             lay = self.sk.layers.get(e.layer)
-            if lay is not None and not lay.visible:
+            if e.hidden or (lay is not None and not lay.visible):
                 continue
             o = e.outline(max(0.02, 0.6 / s))
             if len(o) < 2:
@@ -427,7 +427,7 @@ class SketchView(QGraphicsView):
     def _visible_ents(self):
         for e in self.sk.entities:
             lay = self.sk.layers.get(e.layer)
-            if lay is not None and (not lay.visible or lay.locked):
+            if e.hidden or (lay is not None and (not lay.visible or lay.locked)):
                 continue
             yield e
 
@@ -927,6 +927,8 @@ class SketchView(QGraphicsView):
             if not moved:                       # короткий правый клик: закончить/отменить команду
                 if self.tool == "select":
                     self._context_menu(ev)
+                elif self.tool == "node":
+                    self.ne.context_menu(ev.globalPosition().toPoint(), self.mapToScene(ev.position().toPoint()))
                 elif self.tool == "poly" and len(self.pts) >= 2:
                     self.finish_poly(False)
                 else:
@@ -951,10 +953,7 @@ class SketchView(QGraphicsView):
                 y0, y1 = sorted((a.y(), b.y()))
                 ltr = a.x() <= b.x()
                 ids = set()
-                for e in self.sk.entities:
-                    lay = self.sk.layers.get(e.layer)
-                    if lay is not None and (not lay.visible or lay.locked):
-                        continue
+                for e in self._visible_ents():
                     bx0, by0, bx1, by1 = e.bbox()
                     inside = bx0 >= x0 and bx1 <= x1 and by0 >= y0 and by1 <= y1
                     touch = not (bx1 < x0 or bx0 > x1 or by1 < y0 or by0 > y1)
@@ -1528,6 +1527,8 @@ class SketchTab(QWidget):
         self.tree.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
         self.tree.itemSelectionChanged.connect(self._tree_select)
         self.tree.itemChanged.connect(self._tree_rename)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._tree_menu)
         side.addWidget(self.tree, 1)
         self.lb_info = QLabel("")
         self.lb_info.setWordWrap(True)
@@ -1970,8 +1971,10 @@ class SketchTab(QWidget):
             top = QTreeWidgetItem([f"{name} ({len(by[name])})"])
             top.setForeground(0, QBrush(QColor(layer_color(name))))
             top.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            for e in by[name]:
-                ch = QTreeWidgetItem([("⛓ " if e.group else "") + e.title()])
+            for e in reversed(by[name]):                         # сверху списка — верхний объект (как в Corel)
+                ch = QTreeWidgetItem([("⛓ " if e.group else "") + ("⊘ " if e.hidden else "") + e.title()])
+                if e.hidden:
+                    ch.setForeground(0, QBrush(QColor(150, 150, 150)))
                 ch.setData(0, Qt.UserRole, e.id)
                 ch.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsEditable)
                 top.addChild(ch)
@@ -1991,6 +1994,58 @@ class SketchTab(QWidget):
             self.lb_info.setText(f"Выбрано: {n} · габарит {w:.1f} × {h:.1f} мм · слой: {', '.join(sorted({e.layer for e in sel}))}")
         else:
             self.lb_info.setText(f"Рабочий слой: <b>{self.sk.current_layer}</b>. Объектов: {len(self.sk.entities)}.")
+
+    def _tree_menu(self, pos):
+        it = self.tree.itemAt(pos)
+        if it is None or it.parent() is None:
+            return
+        if not it.isSelected():
+            self.tree.clearSelection()
+            it.setSelected(True)
+        ids = {i.data(0, Qt.UserRole) for i in self.tree.selectedItems() if i.parent() is not None}
+        ents = [e for e in self.sk.entities if e.id in ids]
+        if not ents:
+            return
+        view = self.view
+        m = QMenu(self)
+        sub = m.addMenu("Порядок")
+        for text, mode in (("На шаг выше", "forward"), ("На шаг ниже", "backward"), ("В самый верх", "front"), ("В самый низ", "back")):
+            sub.addAction(text).triggered.connect(lambda _=False, md=mode: self._tree_order(ids, md))
+        lay = m.addMenu("Переместить на слой")
+        names = list(self.sk.layers)
+        for nm in names:
+            a = lay.addAction(nm)
+            a.setEnabled(any(e.layer != nm for e in ents))
+            a.triggered.connect(lambda _=False, n=nm: self._tree_layer(ids, n))
+        cur = names.index(ents[0].layer) if ents[0].layer in names else -1
+        if cur > 0:
+            m.addAction(f"На слой выше ({names[cur - 1]})").triggered.connect(lambda _=False, n=names[cur - 1]: self._tree_layer(ids, n))
+        if 0 <= cur < len(names) - 1:
+            m.addAction(f"На слой ниже ({names[cur + 1]})").triggered.connect(lambda _=False, n=names[cur + 1]: self._tree_layer(ids, n))
+        m.addSeparator()
+        if any(e.hidden for e in ents):
+            m.addAction("Сделать видимым").triggered.connect(lambda: self._tree_hide(ids, False))
+        if any(not e.hidden for e in ents):
+            m.addAction("Скрыть").triggered.connect(lambda: self._tree_hide(ids, True))
+        m.addSeparator()
+        m.addAction("Копировать").triggered.connect(lambda: (view.set_sel(ids), view.copy_sel()))
+        m.addAction("Дублировать").triggered.connect(lambda: (view.set_sel(ids), view.duplicate()))
+        m.addAction("Удалить").triggered.connect(lambda: (view.set_sel(ids), view.delete_sel()))
+        m.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _tree_order(self, ids, mode):
+        self.sk.reorder(ids, mode)
+        self.view.rebuild()
+
+    def _tree_layer(self, ids, layer):
+        self.sk.move_to_layer(ids, layer)
+        self.view.rebuild()
+
+    def _tree_hide(self, ids, hidden):
+        self.sk.set_hidden(ids, hidden)
+        if hidden:
+            self.view.set_sel(self.view.sel - set(ids))
+        self.view.rebuild()
 
     def _tree_select(self):
         if self._sync:

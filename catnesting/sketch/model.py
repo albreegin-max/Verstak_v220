@@ -32,6 +32,7 @@ class Entity:
     tool: str = ""                 # инструмент паза: "" — обычный, "ball" — шаровая, "v90" — V-фреза с углом
     lw: float = 0.0                # толщина линии, мм (0 — по умолчанию); только вид и DXF-чертёж, на ЧПУ не влияет
     color: str = ""                # цвет линии "#rrggbb" ("" — цвет слоя)
+    hidden: bool = False           # скрыт в списке объектов: не рисуется, не выбирается, не уходит в раскрой
     fill: str = ""                 # заливка замкнутого контура: "" — нет, "#rrggbb" — цвет, "mat:Название" — материал; только вид
 
     def title(self) -> str:
@@ -616,6 +617,24 @@ class Sketch:
         return out
 
     # ------------------------------------------------------------ порядок, замыкание
+    def set_hidden(self, ids, hidden: bool) -> int:
+        ids = set(ids)
+        n = [e for e in self.entities if e.id in ids and e.hidden != hidden]
+        if n:
+            self.snapshot()
+            for e in n:
+                e.hidden = hidden
+        return len(n)
+
+    def move_to_layer(self, ids, layer: str) -> int:
+        ids = set(ids)
+        n = [e for e in self.entities if e.id in ids and e.layer != layer]
+        if n and layer in self.layers:
+            self.snapshot()
+            for e in n:
+                e.layer = layer
+        return len(n)
+
     def reorder(self, ids, mode: str) -> int:
         """Порядок отрисовки (сверху — последние): front / back — в край, forward / backward — на один шаг."""
         ids = set(ids)
@@ -720,7 +739,7 @@ class Sketch:
     def paths(self, visible_only: bool = True) -> list[Path]:
         out = []
         for i, e in enumerate(self.entities):
-            if visible_only and not self.layers.get(e.layer, Layer(e.layer)).visible:
+            if visible_only and (e.hidden or not self.layers.get(e.layer, Layer(e.layer)).visible):
                 continue
             segs = e.segments()
             if segs:

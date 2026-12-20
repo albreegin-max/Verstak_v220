@@ -243,7 +243,7 @@ class NodeEditor:
                 return
             ni = self._node_at(x, y)
             if ni is not None:
-                if shift:
+                if shift or bool(mods & Qt.ControlModifier):
                     self.sel ^= {ni}
                 elif ni not in self.sel:
                     self.sel = {ni}
@@ -454,6 +454,96 @@ class NodeEditor:
         self.v.rebuild()
         self._sync()
 
+    def join_nodes(self):
+        """Объединить два выбранных узла: два конца разомкнутой кривой — замкнуть; два соседних узла — слить в один (по середине)."""
+        if not self.is_path():
+            return self._need()
+        e = self.ent()
+        n = len(e.bz)
+        if len(self.sel) != 2:
+            self.v.status.emit("Выберите ровно два узла: два конца кривой или два соседних узла.")
+            return
+        i, j = sorted(self.sel)
+        if not e.closed and (i, j) == (0, n - 1):
+            self.close_path()
+            return
+        adj = (j == i + 1) or (e.closed and i == 0 and j == n - 1)
+        if not adj or n <= (3 if e.closed else 2):
+            self.v.status.emit("Объединить можно два соседних узла или два конца разомкнутой кривой.")
+            return
+        lo, hi = (j, i) if (e.closed and i == 0 and j == n - 1) else (i, j)       # lo → hi по ходу кривой
+        a, b = e.bz[lo], e.bz[hi]
+        self.v.sk.snapshot()
+        mid = ((a.p[0] + b.p[0]) / 2.0, (a.p[1] + b.p[1]) / 2.0)
+        d = (mid[0] - a.p[0], mid[1] - a.p[1])
+        d2 = (mid[0] - b.p[0], mid[1] - b.p[1])
+        new = bz.BNode(mid, a=(a.a[0] + d[0], a.a[1] + d[1]) if a.a else None,
+                       b=(b.b[0] + d2[0], b.b[1] + d2[1]) if b.b else None, t=a.t)
+        e.bz[lo] = new
+        del e.bz[hi]
+        self.sel, self.seg = {min(lo, len(e.bz) - 1)}, None
+        self.v.rebuild()
+        self._sync()
+        self.v.status.emit("Узлы объединены.")
+
+    def context_menu(self, gpos, sp):
+        """Правая кнопка в режиме «Узлы»: действия над узлом/сегментом под курсором."""
+        from PySide6.QtWidgets import QMenu
+        e = self.ent()
+        if e is None:
+            hit = self.v._hit(sp.x(), sp.y())
+            if hit is None:
+                self.v.cancel()
+                return
+            self.activate(hit)
+            self.v.sel, self.v.order = {hit.id}, [hit.id]
+            self.v.rebuild()
+            e = self.ent()
+        x, y = sp.x(), sp.y()
+        ni = self._node_at(x, y)
+        seg_t = None
+        if ni is not None:
+            if ni not in self.sel:
+                self.sel, self.seg = {ni}, None
+        elif e.kind == "path":
+            si, t, d, _pt = bz.nearest(e.bz, e.closed, x, y)
+            if si >= 0 and d < self._tol(self.SEG_PX * 1.6):
+                n = len(e.bz)
+                self.seg, self.sel, seg_t = si, {si, (si + 1) % n}, (si, t)
+        self.v.rebuild()
+        self._sync()
+        m = QMenu(self.v)
+        ns = len(self.sel)
+        if seg_t is not None:
+            m.addAction("Добавить узел здесь").triggered.connect(lambda: self._insert_at(*seg_t))
+            m.addAction("Сегмент — прямой").triggered.connect(lambda: self.seg_kind("line"))
+            m.addAction("Сегмент — кривая").triggered.connect(lambda: self.seg_kind("curve"))
+            m.addAction("Удалить сегмент").triggered.connect(self.delete_segment)
+        if ns and seg_t is None:
+            m.addAction("Разбить кривую в узле").triggered.connect(self.break_path)
+            m.addAction("Удалить узел" if ns == 1 else "Удалить узлы").triggered.connect(self.delete)
+            a = m.addAction("Объединить узлы")
+            a.setEnabled(ns == 2)
+            a.triggered.connect(self.join_nodes)
+            m.addSeparator()
+            m.addAction("Острый").triggered.connect(lambda: self.node_type(bz.CUSP))
+            m.addAction("Гладкий").triggered.connect(lambda: self.node_type(bz.SMOOTH))
+            m.addAction("Симметричный").triggered.connect(lambda: self.node_type(bz.SYM))
+        m.addSeparator()
+        m.addAction("Выбрать все узлы").triggered.connect(self.select_all)
+        m.addAction("Замкнуть / разомкнуть").triggered.connect(self.close_path)
+        m.exec(gpos)
+
+    def _insert_at(self, si, t):
+        e = self.ent()
+        if e is None or e.kind != "path":
+            return
+        self.v.sk.snapshot()
+        k = bz.split_segment(e.bz, e.closed, si, t)
+        self.sel, self.seg = {k}, None
+        self.v.rebuild()
+        self._sync()
+
     def select_all(self):
         e = self.ent()
         if e is not None:
@@ -630,8 +720,8 @@ class NodeBar(QFrame):
         self.ed = ed
         ed.bar = self
         self.setObjectName("NodeBar")
-        self.setStyleSheet("#NodeBar{border:1px solid #3a3f4b;border-radius:8px;background:#1c1f26;}"
-                           "#NodeBar QPushButton{padding:4px 9px;}")
+        self.setFrameShape(QFrame.StyledPanel)                # цвета берутся из темы, а не зашиты тёмными
+        self.setStyleSheet("#NodeBar QPushButton{padding:4px 9px;}")
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 5, 8, 5)
         lay.setSpacing(5)
@@ -649,7 +739,7 @@ class NodeBar(QFrame):
         def sep():
             f = QFrame()
             f.setFrameShape(QFrame.VLine)
-            f.setStyleSheet("color:#3a3f4b;")
+            f.setFrameShadow(QFrame.Sunken)
             lay.addWidget(f)
 
         lay.addWidget(QLabel("<b>Узлы</b>"))
@@ -663,6 +753,7 @@ class NodeBar(QFrame):
         add("● Гладкий", "Гладкий узел: ручки на одной линии (двойной клик по узлу — острый ⇄ гладкий)", lambda: ed.node_type(bz.SMOOTH))
         add("◈ Симметричный", "Симметричный узел: ручки на одной линии и одной длины", lambda: ed.node_type(bz.SYM))
         sep()
+        add("⊕ Объединить", "Объединить два выбранных узла: концы кривой — замкнуть, соседние — слить в один", ed.join_nodes)
         add("◯ Замкнуть / разомкнуть", "Замкнуть контур (или разомкнуть замкнутый)", ed.close_path)
         add("✂ Разорвать", "Разорвать кривую в выбранном узле", ed.break_path)
         add("⇄ Развернуть", "Изменить направление кривой", ed.reverse)
