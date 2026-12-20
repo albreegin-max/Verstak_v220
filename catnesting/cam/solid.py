@@ -24,6 +24,7 @@ from .sim import path_moves
 class Level:
     z: float                      # высота дна, мм над столом (0 — насквозь)
     loops: list = field(default_factory=list)       # границы накопленной области A_z: [(N,2)] в координатах листа, воздух слева
+    floor: bool = True            # рисовать дно уровня; False — уровень лишь даёт стенку корпуса фасонной фрезы, дно рисует рельеф
 
 
 @dataclass
@@ -36,6 +37,7 @@ class Solid:
     relief: object = None         # cam.relief.Relief — гладкий рельеф от фасонных фрез (или None)
     rquads: object = None         # четырёхугольники рельефа (n,4,3), уже без попавших в воздух/выборки прямых фрез
     rquads_lo: object = None      # то же, грубее (для вращения вида)
+    rlod: object = None           # {шаг сетки в ячейках: четырёхугольники} — уровни детализации рельефа
 
     def stats(self) -> str:
         n = sum(len(l.loops) for l in self.levels)
@@ -228,11 +230,11 @@ def loop_area(P: np.ndarray) -> float:
 
 # ---------------------------------------------------------------- построение
 
-def _put(res, base_lvl, steps, poly, thickness):
+def _put(res, base_lvl, steps, poly, thickness, prof=False):
     for dz, rr in steps:
         lv = round(base_lvl + dz, 1)
         if lv < thickness - 0.05 or len(steps) == 1:
-            res.setdefault(lv, []).append((poly, rr))
+            res.setdefault(lv, []).append((poly, rr, prof))
 
 
 def _levels_of(paths, thickness):
@@ -267,11 +269,11 @@ def _levels_of(paths, thickness):
                     poly.append((nx, ny))
                 else:
                     if len(poly) >= 1:
-                        _put(res, base_lvl, steps, np.array(poly), thickness)
+                        _put(res, base_lvl, steps, np.array(poly), thickness, p.tool.is_profile)
                     poly = [(x, y), (nx, ny)]
             x, y, z = nx, ny, nz
         if poly:
-            _put(res, base_lvl, steps, np.array(poly), thickness)
+            _put(res, base_lvl, steps, np.array(poly), thickness, p.tool.is_profile)
     return res
 
 
@@ -288,7 +290,7 @@ def build_solid(width: float, height: float, thickness: float, paths: list, g: f
     done = 0
     for z in sorted(lv):
         phi = np.full((ny + 2, nx + 2), 1e3, np.float32)
-        for poly, r in lv[z]:
+        for poly, r, _pf in lv[z]:
             _stamp_polyline(phi, g, poly, r)
             done += 1
             if progress:
@@ -298,7 +300,7 @@ def build_solid(width: float, height: float, thickness: float, paths: list, g: f
         edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = g          # рамка из «материала»: контуры замкнуты в пределах листа
         loops = [simplify_loop(q, tol) for q in iso_loops(edge, g)]
         loops = [q for q in loops if len(q) >= 3 and abs(loop_area(q)) > 0.05]
-        levels.append(Level(float(z), loops))
+        levels.append(Level(float(z), loops, floor=not all(pf for _, _, pf in lv[z])))
     sol = Solid(float(width), float(height), thickness, g, levels)
     try:
         from .relief import build_relief
@@ -321,8 +323,8 @@ def build_solid(width: float, height: float, thickness: float, paths: list, g: f
                 Q = Q[keep]
             return Q
         sol.relief = rel
-        sol.rquads = _clean(rel.quads(1))
-        sol.rquads_lo = _clean(rel.quads(4))
+        sol.rlod = {k: _clean(rel.quads(k)) for k in (1, 2, 4, 8, 16)}
+        sol.rquads, sol.rquads_lo = sol.rlod[1], sol.rlod[4]
     return sol
 
 

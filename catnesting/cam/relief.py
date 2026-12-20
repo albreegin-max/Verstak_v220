@@ -32,6 +32,7 @@ class Relief:
 
     def __init__(self, T: float, g: float, passes: list, tiles: set):
         self.T, self.g, self.passes, self.tiles = float(T), float(g), passes, tiles
+        self._rmin = max(min((ps.R for ps in passes), default=1.0), 1e-6)
 
     def eval(self, P, box=None):
         """(z, rat): высота материала и расстояние до оси / радиус (min по проходам) в точках P (m,2)."""
@@ -72,7 +73,8 @@ class Relief:
             z, rat = z.reshape(XX.shape), rat.reshape(XX.shape)
             a, b, c, d = z[:-1, :-1], z[:-1, 1:], z[1:, 1:], z[1:, :-1]
             ra, rb, rc, rd = rat[:-1, :-1], rat[:-1, 1:], rat[1:, 1:], rat[1:, :-1]
-            cut = (np.minimum(np.minimum(a, b), np.minimum(c, d)) < T - eps) & ((ra + rb + rc + rd) / 4.0 <= 1.0)
+            cut = ((np.minimum(np.minimum(a, b), np.minimum(c, d)) < T - eps) & (np.maximum(np.maximum(a, b), np.maximum(c, d)) > 0.01)   # z≈0 — насквозь
+                   & ((ra + rb + rc + rd) / 4.0 <= 1.0 + h / self._rmin))
             jj, ii = np.nonzero(cut)
             if not len(jj):
                 continue

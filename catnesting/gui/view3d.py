@@ -8,7 +8,7 @@ import time
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF, QTransform
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
 from PySide6.QtWidgets import QApplication, QCheckBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from ..cam import solid as solidmod
@@ -228,7 +228,7 @@ class Canvas3D(QWidget):
             gy += step
         # плита-тело
         if self.solid is not None and self.prep:
-            self._paint_solid(p, m)
+            self._paint_solid_cached(p, m)
             if self.show_paths and self.rings:
                 p.setPen(QPen(QColor(40, 160, 220, 200), 1))
                 for ring in self.rings:
@@ -324,19 +324,23 @@ class Canvas3D(QWidget):
             for L in sol.levels:
                 loops = [solidmod.simplify_loop(q, tol) if tol > 0 else q for q in L.loops]
                 lvl.append((L.z, loops))
+            floors = [L.floor for L in sol.levels]
             walls = solidmod.level_walls(lvl, sol.thickness)
             for (z, loops), w in zip(lvl, walls):
-                lv.append({"z": z, "loops": [to_scene(q) for q in loops], "segs": scene_walls(w)})
+                lv.append({"z": z, "loops": [to_scene(q) for q in loops], "segs": scene_walls(w), "floor": floors[len(lv)]})
             rw = solidmod.level_walls([(0.0, [rect])], sol.thickness)[0]
             self.prep[name] = {"levels": lv, "rect": to_scene(rect), "rect_segs": scene_walls(rw)}
         self.rel = None
-        for key, rq in (("hi", getattr(sol, "rquads", None)), ("lo", getattr(sol, "rquads_lo", None))):
-            if rq is not None and len(rq):
-                Q = np.array(rq, float)
-                xy = to_scene(Q[:, :, :2].reshape(-1, 2)).reshape(-1, 4, 2)
-                Q = np.concatenate([xy, Q[:, :, 2:3]], axis=2)
-                self.rel = self.rel or {}
-                self.rel[key] = {"Q": Q, "N": quad_normals(Q)}
+        self._cache = None
+        lod = getattr(sol, "rlod", None)
+        if lod:
+            self.rel = {"g": getattr(getattr(sol, "relief", None), "g", 1.0)}
+            for k, rq in lod.items():
+                if rq is not None and len(rq):
+                    Q = np.array(rq, float)
+                    xy = to_scene(Q[:, :, :2].reshape(-1, 2)).reshape(-1, 4, 2)
+                    Q = np.concatenate([xy, Q[:, :, 2:3]], axis=2)
+                    self.rel[k] = {"Q": Q, "N": quad_normals(Q)}
         hi = self.prep["hi"]
         self.snap3 = Snap3D([(lv["z"], lv["loops"]) for lv in hi["levels"]], hi["rect"], sol.thickness)
         self.m_pts, self.m_hover = [], None
@@ -418,6 +422,25 @@ class Canvas3D(QWidget):
                 last = q
             p.drawPolygon(QPolygonF([QPointF(ax[j], ay[j]), QPointF(bx[j], by[j]), QPointF(cx[j], cy[j]), QPointF(dx[j], dy[j])]))
 
+    def _paint_solid_cached(self, p, m):
+        """В покое тело рисуется в картинку один раз — наведение мыши, рулетка и т.п. не пересчитывают сотни тысяч граней."""
+        if self._busy:
+            self._paint_solid(p, m)
+            return
+        dpr = self.devicePixelRatioF()
+        key = (round(self.az, 3), round(self.el, 3), round(self.zoom, 6), round(self.pan.x(), 2), round(self.pan.y(), 2),
+               self.width(), self.height(), dpr, id(self.solid))
+        c = getattr(self, "_cache", None)
+        if c is None or c[0] != key:
+            pm = QPixmap(int(self.width() * dpr), int(self.height() * dpr))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.transparent)
+            pp = QPainter(pm)
+            self._paint_solid(pp, m)
+            pp.end()
+            self._cache = c = (key, pm)
+        p.drawPixmap(0, 0, c[1])
+
     def _paint_solid(self, p, m):
         sol = self.solid
         T = sol.thickness
@@ -430,7 +453,7 @@ class Canvas3D(QWidget):
         prev = None
         for lv in pr["levels"]:
             z = lv["z"]
-            if z > 0.01:                                                       # дно выборки: область уровня минус более глубокие
+            if z > 0.01 and lv.get("floor", True):                            # дно выборки: область уровня минус более глубокие
                 path = self._path(lv["loops"] + (prev["loops"] if prev else []), z)
                 p.setPen(Qt.NoPen)
                 p.setBrush(self._tex_brush(z))
@@ -455,7 +478,17 @@ class Canvas3D(QWidget):
         R = getattr(self, "rel", None)
         if not R:
             return
-        R = R.get("lo" if busy and "lo" in R else "hi") or R.get("hi") or R.get("lo")
+        want = 16 if busy else 1
+        for k in (1, 2, 4, 8, 16):                                    # самая подробная версия, у которой грань на экране ≥ ~1,5 px
+            if k >= want and R["g"] * k * self.zoom >= 1.5:
+                want = k
+                break
+        else:
+            want = 16
+        have = [k for k in (1, 2, 4, 8, 16) if k in R and k >= want] or [k for k in (16, 8, 4, 2, 1) if k in R]
+        if not have:
+            return
+        R = R[have[0]]
         Q, N = R["Q"], R["N"]
         idx = np.arange(len(Q))
         X, Y, yr = self._proj(Q[idx, :, 0], Q[idx, :, 1], Q[idx, :, 2])
