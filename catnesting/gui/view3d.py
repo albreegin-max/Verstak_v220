@@ -330,13 +330,13 @@ class Canvas3D(QWidget):
             rw = solidmod.level_walls([(0.0, [rect])], sol.thickness)[0]
             self.prep[name] = {"levels": lv, "rect": to_scene(rect), "rect_segs": scene_walls(rw)}
         self.rel = None
-        rq = getattr(sol, "rquads", None)
-        if rq is not None and len(rq):
-            Q = np.array(rq, float)
-            xy = to_scene(Q[:, :, :2].reshape(-1, 2)).reshape(-1, 4, 2)
-            Q = np.concatenate([xy, Q[:, :, 2:3]], axis=2)
-            n = quad_normals(Q)
-            self.rel = {"Q": Q, "N": n, "C": Q.mean(1)}
+        for key, rq in (("hi", getattr(sol, "rquads", None)), ("lo", getattr(sol, "rquads_lo", None))):
+            if rq is not None and len(rq):
+                Q = np.array(rq, float)
+                xy = to_scene(Q[:, :, :2].reshape(-1, 2)).reshape(-1, 4, 2)
+                Q = np.concatenate([xy, Q[:, :, 2:3]], axis=2)
+                self.rel = self.rel or {}
+                self.rel[key] = {"Q": Q, "N": quad_normals(Q)}
         hi = self.prep["hi"]
         self.snap3 = Snap3D([(lv["z"], lv["loops"]) for lv in hi["levels"]], hi["rect"], sol.thickness)
         self.m_pts, self.m_hover = [], None
@@ -455,10 +455,9 @@ class Canvas3D(QWidget):
         R = getattr(self, "rel", None)
         if not R:
             return
-        Q, N, C = R["Q"], R["N"], R["C"]
+        R = R.get("lo" if busy and "lo" in R else "hi") or R.get("hi") or R.get("lo")
+        Q, N = R["Q"], R["N"]
         idx = np.arange(len(Q))
-        if busy and len(idx) > 6000:
-            idx = idx[:: int(math.ceil(len(idx) / 6000))]
         X, Y, yr = self._proj(Q[idx, :, 0], Q[idx, :, 1], Q[idx, :, 2])
         W, H = self.width(), self.height()
         on = (X.max(1) > -20) & (X.min(1) < W + 20) & (Y.max(1) > -20) & (Y.min(1) < H + 20)

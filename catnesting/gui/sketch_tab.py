@@ -26,6 +26,7 @@ from .sketch_ruler import Ruler
 from .sketch_icons import bind, canvas_colors, icon, iconize, is_light, on_theme
 from .node_edit import NodeBar, NodeEditor, tool_cursor, tool_icon
 from ..sketch.dxf import write_dxf
+from ..sketch.svg import write_svg
 from ..sketch.model import (Entity, Sketch, arc_three_points, layer_color, layer_title, op_layer_name, rect_entity,
                             slot_entity)
 
@@ -96,6 +97,8 @@ class SketchView(QGraphicsView):
     viewChanged = Signal()        # сдвиг/масштаб — для линеек
     close_requested = Signal()
     combine_requested = Signal()
+    export_requested = Signal()
+    import_requested = Signal()
     ungroup_requested = Signal()
     nudge = Signal(int, int, float)   # сдвиг стрелками: ux, uy, множитель шага (Shift ×10, Ctrl ÷10)
 
@@ -1043,7 +1046,11 @@ class SketchView(QGraphicsView):
             m.addAction("Объединить").triggered.connect(self.combine_requested.emit)
             m.addAction("Разъединить").triggered.connect(self.ungroup_requested.emit)
         if m.actions():
-            m.exec(ev.globalPosition().toPoint())
+            m.addSeparator()
+        if has:
+            m.addAction("Экспорт выбранного…\tCtrl+E").triggered.connect(self.export_requested.emit)
+        m.addAction("Импорт…\tCtrl+I").triggered.connect(self.import_requested.emit)
+        m.exec(ev.globalPosition().toPoint())
 
     def keyPressEvent(self, ev):
         k = ev.key()
@@ -1371,7 +1378,9 @@ class SketchTab(QWidget):
                               ("join", self._join, "Склеить концы во всём эскизе: цепочки отрезков с совпадающими концами → замкнутый контур.\nДля выбранных объектов — «Замкнуть выбранные векторы» слева."),
                               ("check", self._check, "Проверить эскиз: разомкнутые контуры, дубли, нулевые элементы"),
                               ("fit", self._fit, "Показать всё"), ("grid", self._grid_dialog, "Сетка: размер поля, шаг, длина осей"),
-                              ("open", self._open, "Открыть чертёж DXF в эскиз…"), ("save", self._save, "Сохранить эскиз в DXF…")):
+                              ("open", self._open, "Открыть чертёж DXF в эскиз…"), ("save", self._save, "Сохранить эскиз в DXF…"),
+                              ("export", self._export, "Экспорт выбранных объектов в DXF или SVG… [Ctrl+E]"),
+                              ("import", self._import, "Импорт DXF или SVG: добавить к эскизу… [Ctrl+I]")):
             top.addWidget(ibtn(name, fn, tip))
             if name == "fit":
                 top.addWidget(self.btn3d)
@@ -1605,6 +1614,10 @@ class SketchTab(QWidget):
         self.view.close_requested.connect(self._close_sel)
         self.view.combine_requested.connect(self._combine)
         self.view.ungroup_requested.connect(self._ungroup)
+        self.view.export_requested.connect(self._export)
+        self.view.import_requested.connect(self._import)
+        for seq, fn in (("Ctrl+E", self._export), ("Ctrl+I", self._import)):
+            QShortcut(QKeySequence(seq), self, activated=fn)
         self.view.status.connect(self.lb_status.setText)
         for seq, fn in (("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo), ("Ctrl+Shift+Z", self._redo)):
             QShortcut(QKeySequence(seq), self, activated=fn)
@@ -1853,6 +1866,63 @@ class SketchTab(QWidget):
         self.sk.name = new.name
         self.view.sel, self.view.order = set(), []
         self.view.fit()
+
+    def _export(self):
+        """Ctrl+E: выбранные объекты (или весь эскиз, если ничего не выбрано) → DXF или SVG по расширению."""
+        sel = [e for e in self.sk.entities if e.id in self.view.sel]
+        if not sel:
+            if not self.sk.entities:
+                QMessageBox.information(self, "Экспорт", "Эскиз пуст.")
+                return
+            if QMessageBox.question(self, "Экспорт", "Ничего не выделено. Экспортировать весь эскиз?") != QMessageBox.Yes:
+                return
+            sel = list(self.sk.entities)
+        base = (self.sk.name or "эскиз") + ("_выбранное" if len(sel) != len(self.sk.entities) else "")
+        p, flt = QFileDialog.getSaveFileName(self, "Экспорт объектов", base + ".dxf", "DXF (*.dxf);;SVG (*.svg)")
+        if not p:
+            return
+        if not os.path.splitext(p)[1]:
+            p += ".svg" if "svg" in flt.lower() else ".dxf"
+        sub = Sketch(self.sk.name or "эскиз")
+        sub.layers.clear()
+        for e in sel:
+            ne = copy.deepcopy(e)
+            ne.group = 0
+            if ne.layer in self.sk.layers:
+                sub.layers[ne.layer] = copy.deepcopy(self.sk.layers[ne.layer])
+            sub.add(ne, snap=False)
+        try:
+            if p.lower().endswith(".svg"):
+                write_svg(sub, p)
+            else:
+                write_dxf(sub, p)
+            self.lb_status.setText(f"Экспортировано объектов: {len(sel)} → {p}")
+        except OSError as exc:
+            QMessageBox.warning(self, "Не сохранилось", str(exc))
+
+    def _import(self):
+        """Ctrl+I: DXF/SVG добавляется к эскизу (позиция как в файле), вставленное выделяется."""
+        p, _ = QFileDialog.getOpenFileName(self, "Импорт в эскиз", "", "Чертежи (*.dxf *.svg);;Все файлы (*)")
+        if not p:
+            return
+        try:
+            from ..importer import read_drawing
+            raw = read_drawing(p)
+            new = Sketch.from_raw(raw, os.path.splitext(os.path.basename(p))[0])
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Не открылось", str(exc))
+            return
+        if not new.entities:
+            QMessageBox.information(self, "Импорт", "В файле нет объектов, которые можно добавить в эскиз.")
+            return
+        self.sk.snapshot()
+        ids = set()
+        for e in new.entities:
+            e.group = 0
+            ids.add(self.sk.add(e, snap=False).id)
+        self.view.set_sel(ids)
+        self.view.rebuild()
+        self.lb_status.setText(f"Импортировано объектов: {len(ids)} из {os.path.basename(p)}")
 
     def _save(self):
         p, _ = QFileDialog.getSaveFileName(self, "Сохранить эскиз", (self.sk.name or "эскиз") + ".dxf", "DXF (*.dxf)")

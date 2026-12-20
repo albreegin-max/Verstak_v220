@@ -35,6 +35,7 @@ class Solid:
     levels: list                  # по возрастанию z
     relief: object = None         # cam.relief.Relief — гладкий рельеф от фасонных фрез (или None)
     rquads: object = None         # четырёхугольники рельефа (n,4,3), уже без попавших в воздух/выборки прямых фрез
+    rquads_lo: object = None      # то же, грубее (для вращения вида)
 
     def stats(self) -> str:
         n = sum(len(l.loops) for l in self.levels)
@@ -305,20 +306,23 @@ def build_solid(width: float, height: float, thickness: float, paths: list, g: f
     except Exception:                                                        # рельеф — украшение: сбой не должен ронять вид
         rel = None
     if rel is not None:
-        Q = rel.quads()
-        if len(Q) and levels:                                                # грани внутри более глубоких прямых вырезов не рисуем
-            C = Q[:, :, :2].mean(1)
-            zc = Q[:, :, 2].mean(1)
-            keep = np.ones(len(Q), bool)
-            for lv in levels:
-                if not lv.loops:
-                    continue
-                m = keep & (zc > lv.z + 0.01)
-                if m.any():
-                    idx = np.nonzero(m)[0]
-                    keep[idx[_inside_many(C[idx], lv.loops)]] = False
-            Q = Q[keep]
-        sol.relief, sol.rquads = rel, Q
+        def _clean(Q):
+            if len(Q) and levels:                                            # грани внутри более глубоких прямых вырезов не рисуем
+                C = Q[:, :, :2].mean(1)
+                zc = Q[:, :, 2].mean(1)
+                keep = np.ones(len(Q), bool)
+                for lv in levels:
+                    if not lv.loops:
+                        continue
+                    m = keep & (zc > lv.z + 0.01)
+                    if m.any():
+                        idx = np.nonzero(m)[0]
+                        keep[idx[_inside_many(C[idx], lv.loops)]] = False
+                Q = Q[keep]
+            return Q
+        sol.relief = rel
+        sol.rquads = _clean(rel.quads(1))
+        sol.rquads_lo = _clean(rel.quads(4))
     return sol
 
 

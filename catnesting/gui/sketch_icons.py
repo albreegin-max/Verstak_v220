@@ -228,6 +228,16 @@ def _draw(name: str, p: QPainter):
     elif name == "open":
         p.drawPolyline(QPolygonF([QPointF(3, 9), QPointF(3, 23), QPointF(22, 23), QPointF(25, 12), QPointF(9, 12), QPointF(7, 23)]))
         p.drawPolyline(QPolygonF([QPointF(3, 9), QPointF(3, 6), QPointF(10, 6), QPointF(12, 9), QPointF(21, 9), QPointF(21, 12)]))
+    elif name == "export":
+        p.drawRect(QRectF(4.5, 11.5, 15, 12))
+        p.setPen(_pen(ACC, 1.8))
+        p.drawLine(QPointF(13, 15), QPointF(24, 4))
+        p.drawPolyline(QPolygonF([QPointF(16, 4), QPointF(24, 4), QPointF(24, 12)]))
+    elif name == "import":
+        p.drawRect(QRectF(9.5, 4.5, 15, 12))
+        p.setPen(_pen(ACC, 1.8))
+        p.drawLine(QPointF(14, 13), QPointF(3, 24))
+        p.drawPolyline(QPolygonF([QPointF(3, 16), QPointF(3, 24), QPointF(11, 24)]))
     elif name == "save":
         p.drawRect(QRectF(4.5, 4.5, 19, 19))
         p.drawRect(QRectF(9.5, 4.5, 9, 7))
