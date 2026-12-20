@@ -514,7 +514,6 @@ class View3D(QWidget):
                                  "кликните первую точку, ведите ко второй — между ними пунктир и размер; второй клик фиксирует.\n"
                                  "Alt+ЛКМ — вращать, пока включена рулетка. Esc — сбросить замер.")
         self.btn_meas.toggled.connect(lambda on: self.cv.set_measure(on))
-        self.cv.measure_off.connect(lambda: self.btn_meas.setChecked(False))
         bar.addWidget(self.btn_meas)
         self.chk_paths = QCheckBox("Траектории")
         self.chk_paths.toggled.connect(self._toggle_paths)
@@ -527,6 +526,7 @@ class View3D(QWidget):
         bar.addWidget(self.lb)
         lay.addLayout(bar)
         self.cv = Canvas3D()
+        self.cv.measure_off.connect(lambda: self.btn_meas.setChecked(False))
         lay.addWidget(self.cv, 1)
         self._data = None
         self._sig = None

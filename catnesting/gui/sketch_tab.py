@@ -134,6 +134,7 @@ class SketchView(QGraphicsView):
         self._drag_snap = False
         self._mv = None                # перенос выбранного мышью в режиме «Выбор»
         self._sc = None                # растягивание за маркер габаритной рамки
+        self._hcur = None              # маркер рамки под курсором (для смены курсора)
         self.clip: list = []           # буфер обмена эскиза (копии объектов)
         self.snap_note = ""
         self.mat_lookup = None         # callable(имя) -> Material | None (для заливки материалом)
@@ -276,22 +277,23 @@ class SketchView(QGraphicsView):
         if not self.measure:
             return
         (ax, ay), (bx, by) = self.measure
-        pen = QPen(QColor(255, 220, 80), 0, Qt.DashLine)
+        ink = QColor(200, 110, 0) if is_light() else QColor(255, 220, 80)
+        pen = QPen(ink, 0, Qt.DashLine)
         pen.setCosmetic(True)
         pen.setWidthF(1.6)
         ln = self.sc.addLine(ax, ay, bx, by, pen)
         ln.setZValue(30)
-        solid = QPen(QColor(255, 220, 80), 0)
+        solid = QPen(ink, 0)
         solid.setCosmetic(True)
         solid.setWidthF(1.2)
         for x, y in ((ax, ay), (bx, by)):
-            d = self.sc.addEllipse(-3, -3, 6, 6, solid, QBrush(QColor(255, 220, 80)))
+            d = self.sc.addEllipse(-3, -3, 6, 6, solid, QBrush(ink))
             d.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
             d.setPos(x, y)
             d.setZValue(31)
         dx, dy = bx - ax, by - ay
         t = QGraphicsSimpleTextItem(f"{math.hypot(dx, dy):.2f} мм   ΔX {dx:.2f}   ΔY {dy:.2f}   {math.degrees(math.atan2(dy, dx)):.1f}°")
-        t.setBrush(QBrush(QColor(255, 235, 120)))
+        t.setBrush(QBrush(ink))
         t.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
         t.setPos((ax + bx) / 2, (ay + by) / 2)
         t.setZValue(32)
@@ -508,6 +510,7 @@ class SketchView(QGraphicsView):
         self.ne.reset()
         if t == "node" and len(self.sel) == 1:
             self.ne.activate(self.sk.get(next(iter(self.sel))))
+        self._hcur = None
         self.viewport().setCursor(tool_cursor("node") if t == "node" else (tool_cursor("select") if t == "select" else Qt.CrossCursor))
         if t in ("move", "copy") and not self.sel:
             self.status.emit("Сначала выберите объекты (инструмент «Выбор»), потом «Сдвиг/Копия».")
@@ -879,7 +882,9 @@ class SketchView(QGraphicsView):
             return
         if self.tool == "select" and self._box is None:
             hn = self._handle_at(sp)
-            self.setCursor(self._HCUR[hn] if hn else Qt.ArrowCursor)
+            if hn != self._hcur:                                   # курсор-стрелки над маркерами рамки: по диагонали, горизонтали, вертикали
+                self._hcur = hn
+                self.viewport().setCursor(self._HCUR[hn] if hn else tool_cursor("select"))
         pt = self._snap(sp, bool(ev.modifiers() & Qt.ShiftModifier), bool(ev.modifiers() & Qt.ControlModifier))
         self.cursor = pt
         if self.tool == "node" and self.ne.move(sp, ev.modifiers()):
@@ -1140,7 +1145,7 @@ class SketchView(QGraphicsView):
             return
         if self._ghost is None:
             self._ghost = QGraphicsPathItem()
-            pen = QPen(QColor(255, 255, 255, 190), 0, Qt.DashLine)
+            pen = QPen(QColor(40, 48, 64, 220) if is_light() else QColor(255, 255, 255, 190), 0, Qt.DashLine)
             pen.setCosmetic(True)
             self._ghost.setPen(pen)
             self._ghost.setZValue(20)
