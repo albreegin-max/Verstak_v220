@@ -45,3 +45,12 @@ def test_relief_depth_and_rounded_corner():
     c = poly[0]
     assert rel.height_at(np.array([[100.0, 100.0]]))[0] == 16.0
     assert rel.height_at(c[None])[0] <= z0 + 0.6
+
+
+def test_quad_normals_up_and_slope():
+    from catnesting.cam.relief import quad_normals
+    Q = np.array([[[0, 0, 0], [1, 0, 1], [1, 1, 1], [0, 1, 0]],            # скат 45°
+                  [[0, 0, 5], [1, 0, 5], [1, 1, 5], [0, 1, 5]]], float)    # плоскость
+    n = quad_normals(Q)
+    assert abs(n[0, 2] - math.sqrt(0.5)) < 1e-9 and abs(n[0, 0]) > 0.7
+    assert abs(n[1, 2] - 1.0) < 1e-9
