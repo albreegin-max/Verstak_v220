@@ -37,6 +37,9 @@ def _wood(h: int, w: int) -> np.ndarray:
     return np.clip(v[..., None] * base, 0, 255).astype(np.uint8)
 
 
+from ..cam.relief import quad_normals  # noqa: E402
+
+
 class Canvas3D(QWidget):
     measure_off = Signal()                     # Esc в режиме рулетки
 
@@ -332,9 +335,7 @@ class Canvas3D(QWidget):
             Q = np.array(rq, float)
             xy = to_scene(Q[:, :, :2].reshape(-1, 2)).reshape(-1, 4, 2)
             Q = np.concatenate([xy, Q[:, :, 2:3]], axis=2)
-            n = np.cross(Q[:, 1] - Q[:, 0], Q[:, 3] - Q[:, 0]) + np.cross(Q[:, 2] - Q[:, 1], Q[:, 2] - Q[:, 3])
-            n *= np.where(n[:, 2:3] < 0, -1.0, 1.0)
-            n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
+            n = quad_normals(Q)
             self.rel = {"Q": Q, "N": n, "C": Q.mean(1)}
         hi = self.prep["hi"]
         self.snap3 = Snap3D([(lv["z"], lv["loops"]) for lv in hi["levels"]], hi["rect"], sol.thickness)

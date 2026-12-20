@@ -2,7 +2,7 @@
 AppName=Верстак
 AppPublisher=Верстак
 AppId={{7C1E5B0A-3D52-4E0F-9B7A-6F7D3A2C9E11}
-AppVersion=0.53.5
+AppVersion=0.53.6
 DefaultDirName={autopf}\Verstak
 DefaultGroupName=Верстак
 SetupIconFile=assets\Verstak.ico

@@ -149,3 +149,10 @@ def build_relief(width: float, height: float, thickness: float, paths, max_nodes
             progress(k + 1, len(passes))
     np.clip(H, 0.0, T, out=H)
     return Relief(x0, y0, g, H, T, RAT)
+
+
+def quad_normals(Q: np.ndarray) -> np.ndarray:
+    """Единичные нормали граней (n,4,3), направленные вверх (по диагоналям четырёхугольника)."""
+    n = np.cross(Q[:, 2] - Q[:, 0], Q[:, 3] - Q[:, 1])
+    n *= np.where(n[:, 2:3] < 0, -1.0, 1.0)
+    return n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
