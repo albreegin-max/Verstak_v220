@@ -424,7 +424,10 @@ class ProfileEditor(QDialog):
         b_add = QPushButton("Добавить точку")
         b_del = QPushButton("Удалить точку")
         b_rst = QPushButton("Сбросить (обычная фреза)")
-        for b in (b_add, b_del, b_rst):
+        b_imp = QPushButton("Импорт профиля из DXF…")
+        b_imp.setToolTip("Чертёж сечения режущей части: ось фрезы — вертикаль X=0, кончик — Y=0.\nМожно одну сторону или обе, линией или замкнутым контуром "
+                         "(из Corel, Базис, ArtCAM, рисовалки). Точки встанут в редактор — их можно править.")
+        for b in (b_add, b_del, b_rst, b_imp):
             b.setFocusPolicy(Qt.NoFocus)
             row.addWidget(b)
         left.addLayout(row)
@@ -456,6 +459,7 @@ class ProfileEditor(QDialog):
         b_add.clicked.connect(self._add)
         b_del.clicked.connect(self.cv.delete_selected)
         b_rst.clicked.connect(self._reset)
+        b_imp.clicked.connect(self._import_dxf)
         for w in (self.sp_D, self.sp_H, self.sp_shank, self.sp_total, self.sp_depth, self.sp_thick):
             w.valueChanged.connect(self._params)
         self.cb_grid.currentIndexChanged.connect(self._params)
@@ -482,6 +486,28 @@ class ProfileEditor(QDialog):
         last = self.nodes[-1] if self.nodes else [0.0, 0.0, 0.0]
         self.nodes.append([min(last[0] + self.grid, self.D / 2.0), min(last[1] + self.grid, self.H), 0.0])
         self.cv.sel = len(self.nodes) - 1
+        self._changed()
+
+    def _import_dxf(self):
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        from ..cam.profile_dxf import profile_from_dxf
+        path, _ = QFileDialog.getOpenFileName(self, "Профиль фрезы (DXF)", "", "Чертежи DXF (*.dxf);;Все файлы (*)")
+        if not path:
+            return
+        try:
+            pr = profile_from_dxf(path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Профиль фрезы", f"Не удалось прочитать профиль: {exc}")
+            return
+        R = max(p[0] for p in pr)
+        Hp = max(p[1] for p in pr)
+        for sp, v in ((self.sp_D, max(2.0 * R, 1.0)), (self.sp_H, max(Hp, self.sp_H.value(), 0.5))):
+            sp.blockSignals(True)
+            sp.setValue(v)
+            sp.blockSignals(False)
+        self.D, self.H = self.sp_D.value(), self.sp_H.value()
+        self.nodes[:] = pe.nodes_from_profile(pr)
+        self.cv.sel = -1
         self._changed()
 
     def _reset(self):

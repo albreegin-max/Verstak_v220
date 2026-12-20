@@ -450,6 +450,7 @@ class Canvas3D(QWidget):
         p.setRenderHint(QPainter.SmoothPixmapTransform, not busy)
         # боковые грани листа
         self._walls(p, pr["rect_segs"], 0.0, T, busy)
+        self._paint_relief(p, busy)                                            # до стенок и верхней грани: они закрывают ступенчатый край сетки у борта
         prev = None
         for lv in pr["levels"]:
             z = lv["z"]
@@ -471,7 +472,6 @@ class Canvas3D(QWidget):
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(QColor(60, 42, 24, 150), 1))
         p.drawPath(path)
-        self._paint_relief(p, busy)
 
     def _paint_relief(self, p, busy):
         """Гладкий рельеф фасонных фрез: сетка граней, дальние — первыми, затенение по нормали."""

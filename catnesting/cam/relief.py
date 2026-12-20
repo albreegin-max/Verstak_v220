@@ -73,8 +73,14 @@ class Relief:
             z, rat = z.reshape(XX.shape), rat.reshape(XX.shape)
             a, b, c, d = z[:-1, :-1], z[:-1, 1:], z[1:, 1:], z[1:, :-1]
             ra, rb, rc, rd = rat[:-1, :-1], rat[:-1, 1:], rat[1:, 1:], rat[1:, :-1]
-            cut = ((np.minimum(np.minimum(a, b), np.minimum(c, d)) < T - eps) & (np.maximum(np.maximum(a, b), np.maximum(c, d)) > 0.01)   # z≈0 — насквозь
-                   & ((ra + rb + rc + rd) / 4.0 <= 1.0 + h / self._rmin))
+            thru = np.maximum(np.maximum(a, b), np.maximum(c, d)) <= 0.01            # ячейка насквозь (материала нет)
+            tp = np.pad(thru, 1, constant_values=True)
+            wide = thru.copy()                                                    # «окно» — только широкое: узкая щель (кончик шара/V) остаётся поверхностью
+            for dj in (-1, 0, 1):
+                for di in (-1, 0, 1):
+                    wide &= tp[1 + dj:1 + dj + thru.shape[0], 1 + di:1 + di + thru.shape[1]]
+            cut = ((np.minimum(np.minimum(a, b), np.minimum(c, d)) < T - eps) & ~wide
+                   & ((ra + rb + rc + rd) / 4.0 <= 1.0 + 2.5 * h / self._rmin))
             jj, ii = np.nonzero(cut)
             if not len(jj):
                 continue

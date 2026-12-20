@@ -248,13 +248,9 @@ class ToolDialog(QDialog):
         self._src = [list(map(float, q)) for q in (getattr(t, "profile_src", None) or [])]
         self._shank = float(getattr(t, "shank_d", 0.0) or 0.0)
         self._total = float(getattr(t, "total_len", 0.0) or 0.0)
-        self.btn_draw = QPushButton("Нарисовать профиль в редакторе…")
+        self.btn_draw = QPushButton("Редактор профиля… (рисование и импорт DXF)")
         self.btn_draw.setToolTip("Редактор сечения режущей части: точки на сетке, дуги, предпросмотр силуэта, результата реза и объёма.")
         self.btn_draw.clicked.connect(self._draw_profile)
-        self.btn_prof = QPushButton("Или загрузить профиль из DXF…")
-        self.btn_prof.setToolTip("Чертёж сечения режущей части: ось фрезы — вертикаль X=0, кончик — Y=0.\n"
-                                 "Можно нарисовать одну сторону или обе, линией или замкнутым контуром (из Corel, Базис, ArtCAM, рисовалки).")
-        self.btn_prof.clicked.connect(self._load_profile)
         self.lb_prof = QLabel()
         self.rel_inner = QCheckBox("считать от внутреннего диаметра")
         self.rel_inner.setChecked(bool(t.rel_inner))
@@ -277,7 +273,6 @@ class ToolDialog(QDialog):
         self.lb_ready.setWordWrap(True)
         f.addRow(self.lb_ready)
         f.addRow("Профиль", self.btn_draw)
-        f.addRow("", self.btn_prof)
         f.addRow("", self.lb_prof)
         f.addRow("Диаметр", self.dia)
         f.addRow("Рабочая длина", self.cutlen)
@@ -333,23 +328,6 @@ class ToolDialog(QDialog):
                     inner_d=self.inner_d.value(), rel_offset=self.rel.value(), rel_inner=self.rel_inner.isChecked(), cut_length=self.cutlen.value(),
                     profile=self._profile)
 
-    def _load_profile(self):
-        from PySide6.QtWidgets import QFileDialog
-        from ..cam.profile_dxf import profile_from_dxf
-        path, _ = QFileDialog.getOpenFileName(self, "Профиль фрезы (DXF)", "", "Чертежи DXF (*.dxf);;Все файлы (*)")
-        if not path:
-            return
-        try:
-            pr = profile_from_dxf(path)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Профиль фрезы", f"Не удалось прочитать профиль: {exc}")
-            return
-        self._profile = pr
-        self.dia.setValue(round(2 * max(r for r, _h in pr), 2))
-        if self.name.text().strip() in ("", "Фреза 8 мм", "Свой профиль"):
-            self.name.setText("Свой профиль " + os.path.splitext(os.path.basename(path))[0])
-        self._kind_changed()
-
     def _draw_profile(self):
         from ..cam import profile_edit as pe
         from .profile_editor import ProfileEditor
@@ -370,7 +348,7 @@ class ToolDialog(QDialog):
 
     def _prof_info(self):
         if len(self._profile) < 2:
-            self.lb_prof.setText("<span style='color:#e8a33d'>Профиль не задан — нарисуйте его в редакторе или загрузите DXF с сечением.</span>")
+            self.lb_prof.setText("<span style='color:#e8a33d'>Профиль не задан — откройте редактор: профиль рисуется там или загружается из DXF.</span>")
             return
         R = max(r for r, _h in self._profile)
         H = max(h for _r, h in self._profile)
@@ -383,7 +361,6 @@ class ToolDialog(QDialog):
         prof = k in PROFILE_KINDS
         self._row_vis(self.cutlen, not prof)
         self._row_vis(self.btn_draw, k == "custom")
-        self._row_vis(self.btn_prof, k == "custom")
         self._row_vis(self.lb_prof, k == "custom")
         self.dia.setEnabled(k != "custom" or len(self._profile) < 2)
         if k == "custom":
@@ -1813,21 +1790,24 @@ class MachinePage(QWidget):
         dup = 0
         replaced = 0
         replace = False
+        add_more = False
         n_have = sum(1 for k in order if k in have)
         if n_have:                                                 # у части контуров траектории уже есть — спросить, что делать
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Question)
             box.setWindowTitle("Траектории уже есть")
-            box.setText(f"У контуров, у которых уже есть траектории: {n_have}.\nЗаменить их новыми (фреза, направление, глубина — как в этом окне)?")
-            b_rep = box.addButton("Заменить", QMessageBox.AcceptRole)
+            box.setText(f"У контуров, у которых уже есть траектории: {n_have}.\nЧто сделать с новой траекторией (фреза, направление, глубина — как в этом окне)?")
+            b_rep = box.addButton("Заменить старые", QMessageBox.AcceptRole)
+            b_add = box.addButton("Добавить ещё одну", QMessageBox.ActionRole)
             box.addButton("Пропустить", QMessageBox.RejectRole)
             b_cancel = box.addButton("Отмена", QMessageBox.DestructiveRole)
             box.exec()
             if box.clickedButton() is b_cancel:
                 return
             replace = box.clickedButton() is b_rep
+            add_more = box.clickedButton() is b_add
         for k in order:
-            if k in have and not replace:
+            if k in have and not replace and not add_more:
                 dup += 1
                 continue
             p = default_path(loops[k], tool, th, climb=cl, op=mk["op"], side=mk["side"], depth=mk["depth"], allowance=mk.get("allowance", 0.0), single_pass=bool(mk.get("single")),
@@ -1839,7 +1819,7 @@ class MachinePage(QWidget):
                 _per = float(np.hypot(*np.diff(_pp, axis=0).T).sum())
                 narrow.append(2 * loops[k].area / max(_per, 1e-9))
                 continue
-            if k in have:
+            if k in have and replace:
                 j = next(n for n, q in enumerate(lst) if q.loop.id == k)
                 p.start_xy = lst[j].start_xy                      # точка врезания остаётся
                 lst[j] = p

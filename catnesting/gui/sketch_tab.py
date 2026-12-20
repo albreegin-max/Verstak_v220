@@ -26,6 +26,7 @@ from .sketch_ruler import Ruler
 from .sketch_icons import bind, canvas_colors, icon, iconize, is_light, on_theme
 from .node_edit import NodeBar, NodeEditor, tool_cursor, tool_icon
 from ..sketch.dxf import write_dxf
+from ..sketch.props import anchor_point
 from ..sketch.svg import write_svg
 from ..sketch.model import (Entity, Sketch, arc_three_points, layer_color, layer_title, op_layer_name, rect_entity,
                             slot_entity)
@@ -100,6 +101,7 @@ class SketchView(QGraphicsView):
     export_requested = Signal()
     import_requested = Signal()
     ungroup_requested = Signal()
+    request_tool = Signal(str)    # вернуть вкладку к инструменту (например, «select» после операции)
     nudge = Signal(int, int, float)   # сдвиг стрелками: ux, uy, множитель шага (Shift ×10, Ctrl ÷10)
 
     def __init__(self, sk: Sketch):
@@ -139,6 +141,14 @@ class SketchView(QGraphicsView):
         self._sc = None                # растягивание за маркер габаритной рамки
         self._hcur = None              # маркер рамки под курсором (для смены курсора)
         self.clip: list = []           # буфер обмена эскиза (копии объектов)
+        self.guides: list = []         # вспомогательные линии (только для работы, в DXF/ЧПУ не идут): ("h", y) | ("v", x) | ("l", p0, p1)
+        self.guide_sel = -1
+        self.guide_preview = None      # тянется из линейки: ("h"|"v", значение)
+        self._gdrag = None             # индекс перетаскиваемой вспомогательной линии
+        self.bool_op = None            # режим «объект с объектом»: union | diff | inter
+        self.bool_first = None         # id первого объекта (инструмент)
+        self.axis_cb = None            # колбэк режима «отразить от линии»
+        self.pick_exclude: set = set()
         self.snap_note = ""
         self.mat_lookup = None         # callable(имя) -> Material | None (для заливки материалом)
         self._tex_cache: dict = {}
@@ -337,6 +347,152 @@ class SketchView(QGraphicsView):
             d = self.sc.addEllipse(-3, -3, 6, 6, pen)
             d.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
 
+    # ------------------------------------------------------------------ вспомогательные линии
+    @staticmethod
+    def _gline(g):
+        """(точка, единичное направление) вспомогательной линии."""
+        if g[0] == "h":
+            return (0.0, g[1]), (1.0, 0.0)
+        if g[0] == "v":
+            return (g[1], 0.0), (0.0, 1.0)
+        (x0, y0), (x1, y1) = g[1], g[2]
+        L = math.hypot(x1 - x0, y1 - y0) or 1.0
+        return (x0, y0), ((x1 - x0) / L, (y1 - y0) / L)
+
+    def _gdist(self, g, x, y) -> float:
+        (px, py), (ux, uy) = self._gline(g)
+        return abs((x - px) * uy - (y - py) * ux)
+
+    def _guide_at(self, x, y, tol=None) -> int:
+        tol = tol if tol is not None else 6.0 / max(self._scale, 1e-9)
+        best, bd = -1, tol
+        for i, g in enumerate(self.guides):
+            d = self._gdist(g, x, y)
+            if d < bd:
+                best, bd = i, d
+        return best
+
+    def _guide_nodes(self) -> list:
+        """Пересечения вспомогательных линий между собой — точки привязки."""
+        out = []
+        for i in range(len(self.guides)):
+            (p, u) = self._gline(self.guides[i])
+            for j in range(i + 1, len(self.guides)):
+                (q, v) = self._gline(self.guides[j])
+                den = u[0] * v[1] - u[1] * v[0]
+                if abs(den) < 1e-9:
+                    continue
+                t = ((q[0] - p[0]) * v[1] - (q[1] - p[1]) * v[0]) / den
+                out.append((p[0] + u[0] * t, p[1] + u[1] * t))
+        return out
+
+    def add_guide(self, g):
+        self.guides.append(g)
+        self.guide_sel = len(self.guides) - 1
+        self.viewport().update()
+
+    def drawForeground(self, p, rect):
+        super().drawForeground(p, rect)
+        if self.mode3d or (not self.guides and self.guide_preview is None):
+            return
+        cx, cy = rect.center().x(), rect.center().y()
+        big = (rect.width() + rect.height()) * 2.0 + 1e4
+        items = [(g, i == self.guide_sel) for i, g in enumerate(self.guides)]
+        if self.guide_preview is not None:
+            items.append((self.guide_preview, False))
+        for g, sel in items:
+            (px, py), (ux, uy) = self._gline(g)
+            t0 = (cx - px) * ux + (cy - py) * uy                   # ближайшая к центру вида точка линии
+            mx, my = px + ux * t0, py + uy * t0
+            col = QColor(255, 140, 0) if sel else (QColor(0, 120, 190) if is_light() else QColor(70, 200, 240))
+            pen = QPen(col, 0, Qt.DashLine)
+            pen.setCosmetic(True)
+            p.setPen(pen)
+            p.drawLine(QPointF(mx - ux * big, my - uy * big), QPointF(mx + ux * big, my + uy * big))
+
+    def _nearest_seg(self, ents, x, y):
+        """Ближайший к точке отрезок контуров ents: (расстояние, p0, p1)."""
+        best = (1e18, None, None)
+        c = np.array([x, y])
+        for e in ents:
+            o = e.outline(0.1)
+            if len(o) < 2:
+                continue
+            a, b = o[:-1], o[1:]
+            ab = b - a
+            L2 = np.maximum((ab ** 2).sum(1), 1e-12)
+            t = np.clip(((c - a) * ab).sum(1) / L2, 0, 1)
+            d = np.hypot(*(a + t[:, None] * ab - c).T)
+            i = int(d.argmin())
+            if d[i] < best[0] and L2[i] > 1e-10:
+                best = (float(d[i]), (float(a[i][0]), float(a[i][1])), (float(b[i][0]), float(b[i][1])))
+        return best
+
+    def _pick_line(self, sp):
+        """Режим «отразить от линии»: клик по линии, кромке контура или вспомогательной линии."""
+        x, y = sp.x(), sp.y()
+        tol = 12.0 / max(self._scale, 1e-9)
+        cand = None
+        gi = self._guide_at(x, y, tol)
+        if gi >= 0:
+            (p, u) = self._gline(self.guides[gi])
+            cand = (self._gdist(self.guides[gi], x, y), p, (p[0] + u[0], p[1] + u[1]))
+        d, a, b = self._nearest_seg([e for e in self._visible_ents() if e.id not in self.pick_exclude], x, y)
+        if a is not None and d < tol and (cand is None or d < cand[0]):
+            cand = (d, a, b)
+        if cand is None:
+            self.status.emit("Рядом нет линии. Кликните по линии, кромке контура или вспомогательной линии (Esc / правая кнопка — отмена).")
+            return
+        cb, self.axis_cb = self.axis_cb, None
+        self.request_tool.emit("select")
+        if cb:
+            cb(cand[1], cand[2])
+
+    def _del_guide(self, i):
+        if 0 <= i < len(self.guides):
+            del self.guides[i]
+        self.guide_sel = -1
+        self.viewport().update()
+
+    def _clear_guides(self):
+        self.guides, self.guide_sel = [], -1
+        self.viewport().update()
+
+    def _leave_pick(self):
+        self.axis_cb, self.bool_first = None, None
+        self.status.emit("Отменено.")
+        self.request_tool.emit("select")
+
+    def start_bool(self, op: str):
+        self.bool_op, self.bool_first = op, None
+        self.set_sel(set())
+        self.set_tool("bool_" + op)
+        name = {"union": "объединить", "diff": "вырезать", "inter": "оставить общую часть"}[op]
+        self.status.emit(f"Кликните ПЕРВЫЙ объект (инструмент: он остаётся), затем ВТОРОЙ — он изменится ({name}). Esc — отмена.")
+
+    def _bool_click(self, sp):
+        e = self._hit(sp.x(), sp.y())
+        if e is None:
+            self.status.emit("Кликните по замкнутому контуру.")
+            return
+        ids = self.sk.group_ids({e.id})
+        if self.bool_first is None:
+            self.bool_first = ids
+            self.set_sel(ids)
+            self.status.emit("Первый выбран. Теперь кликните ВТОРОЙ объект — он будет изменён.")
+            return
+        if ids & self.bool_first:
+            return
+        n, msg, new = self.sk.boolean_pair(self.bool_op, self.bool_first, ids)
+        self.bool_first = None
+        self.status.emit(msg)
+        if n:
+            self.set_sel(new)
+            self.request_tool.emit("select")
+        else:
+            self.set_sel(set())
+            self.status.emit(msg + " Выберите первый объект заново или Esc.")
+
     def _retheme(self):
         self.setBackgroundBrush(QBrush(QColor(*canvas_colors()["bg"])))
         try:
@@ -411,6 +567,10 @@ class SketchView(QGraphicsView):
             d = math.hypot(sx - x, sy - y)
             if d < bd:
                 best, bd, note = (sx, sy), d, "узел"
+        for sx, sy in self._guide_nodes():
+            d = math.hypot(sx - x, sy - y)
+            if d < bd:
+                best, bd, note = (sx, sy), d, "пересечение вспомогательных"
         if ctrl:
             for kind, (sx, sy) in self._ctrl_points(x, y, tol):
                 d = math.hypot(sx - x, sy - y)
@@ -421,6 +581,19 @@ class SketchView(QGraphicsView):
         if best is None and self.grid > 0:
             best = (round(x / self.grid) * self.grid, round(y / self.grid) * self.grid)
         pt = best or (x, y)
+        if note == "":                                                    # не привязались к узлу — пробуем вспомогательные линии
+            gx, gy = pt
+            gtol = 8.0 / max(self._scale, 1e-9)
+            for g in self.guides:                                         # к вспомогательным линиям: по координате или вдоль наклонной
+                if g[0] == "v" and abs(x - g[1]) < gtol:
+                    gx, note = g[1], "вспомогательная"
+                elif g[0] == "h" and abs(y - g[1]) < gtol:
+                    gy, note = g[1], "вспомогательная"
+                elif g[0] == "l" and self._gdist(g, x, y) < gtol:
+                    (p, u) = self._gline(g)
+                    t = (x - p[0]) * u[0] + (y - p[1]) * u[1]
+                    gx, gy, note = p[0] + u[0] * t, p[1] + u[1] * t, "вспомогательная"
+            pt = (gx, gy)
         self.snap_note = note
         if ortho and self.pts:
             ax, ay = self.pts[-1]
@@ -670,6 +843,12 @@ class SketchView(QGraphicsView):
         if self.tool == "node":
             self.ne.press(sp, ev.modifiers())
             return
+        if self.tool == "pickline":
+            self._pick_line(sp)
+            return
+        if self.tool.startswith("bool_"):
+            self._bool_click(sp)
+            return
         self.commit_point(self._snap(sp, bool(ev.modifiers() & Qt.ShiftModifier), bool(ev.modifiers() & Qt.ControlModifier)))
         self._update_ghost()
 
@@ -685,6 +864,16 @@ class SketchView(QGraphicsView):
             else:
                 self._start_scale(hn, sp)
             return
+        gi = self._guide_at(x, y, 5.0 / max(self._scale, 1e-9))
+        if gi >= 0:                                                  # клик по вспомогательной линии: выбрать, потянуть — переместить
+            self.guide_sel, self._gdrag = gi, gi
+            if self.sel:
+                self.set_sel(set())
+            self.viewport().update()
+            return
+        if self.guide_sel >= 0:
+            self.guide_sel = -1
+            self.viewport().update()
         stack = self._hit_stack(x, y)
         if not stack:
             self._box = (sp, sp)
@@ -883,6 +1072,20 @@ class SketchView(QGraphicsView):
         if self._mv is not None:
             self._mv_update(sp, ev.modifiers())
             return
+        if self._gdrag is not None and 0 <= self._gdrag < len(self.guides):
+            pt = self._snap(sp, False, bool(ev.modifiers() & Qt.ControlModifier))
+            g = self.guides[self._gdrag]
+            if g[0] == "h":
+                self.guides[self._gdrag] = ("h", pt[1])
+            elif g[0] == "v":
+                self.guides[self._gdrag] = ("v", pt[0])
+            else:                                                    # наклонная: параллельный перенос так, чтобы линия прошла через курсор
+                (p, u) = self._gline(g)
+                nx, ny = -u[1], u[0]
+                k = (pt[0] - p[0]) * nx + (pt[1] - p[1]) * ny
+                self.guides[self._gdrag] = ("l", (g[1][0] + nx * k, g[1][1] + ny * k), (g[2][0] + nx * k, g[2][1] + ny * k))
+            self.viewport().update()
+            return
         if self.tool == "select" and self._box is None:
             hn = self._handle_at(sp)
             if hn != self._hcur:                                   # курсор-стрелки над маркерами рамки: по диагонали, горизонтали, вертикали
@@ -919,6 +1122,9 @@ class SketchView(QGraphicsView):
             self._sc = None
             self.rebuild()
             return
+        if ev.button() == Qt.LeftButton and self._gdrag is not None:
+            self._gdrag = None
+            return
         if ev.button() == Qt.LeftButton and self._mv is not None:
             mv, self._mv = self._mv, None
             if mv["moved"]:
@@ -934,6 +1140,8 @@ class SketchView(QGraphicsView):
                     self.ne.context_menu(ev.globalPosition().toPoint(), self.mapToScene(ev.position().toPoint()))
                 elif self.tool == "poly" and len(self.pts) >= 2:
                     self.finish_poly(False)
+                elif self.tool == "pickline" or self.tool.startswith("bool_"):
+                    self._leave_pick()
                 else:
                     self.cancel()
             return
@@ -1022,11 +1230,35 @@ class SketchView(QGraphicsView):
 
     def _context_menu(self, ev):
         sp = self.mapToScene(ev.position().toPoint())
+        gi = self._guide_at(sp.x(), sp.y(), 6.0 / max(self._scale, 1e-9))
+        if gi >= 0:
+            self.guide_sel = gi
+            self.viewport().update()
+            gm = QMenu(self)
+            gm.addAction("Удалить вспомогательную линию").triggered.connect(lambda: self._del_guide(gi))
+            gm.addAction("Удалить все вспомогательные линии").triggered.connect(self._clear_guides)
+            gm.exec(ev.globalPosition().toPoint())
+            return
         stack = self._hit_stack(sp.x(), sp.y())
         if stack and not (self.sk.group_ids({stack[0].id}) <= self.sel):
             self.set_sel({stack[0].id})
         m = QMenu(self)
         has = bool(self.sel)
+        if stack:
+            d, a, b = self._nearest_seg([stack[0]], sp.x(), sp.y())
+            if a is not None:
+                def _mk(a=a, b=b):
+                    if abs(a[1] - b[1]) < 1e-6:
+                        self.add_guide(("h", a[1]))
+                    elif abs(a[0] - b[0]) < 1e-6:
+                        self.add_guide(("v", a[0]))
+                    else:
+                        self.add_guide(("l", a, b))
+                m.addAction("Вспомогательная линия по этому отрезку").triggered.connect(_mk)
+                m.addSeparator()
+        if self.guides:
+            m.addAction("Удалить все вспомогательные линии").triggered.connect(self._clear_guides)
+            m.addSeparator()
         if has:
             sub = m.addMenu("Порядок")
             for text, mode, key in (("На передний план слоя", "front", "Shift+PgUp"), ("На задний план слоя", "back", "Shift+PgDown"),
@@ -1080,6 +1312,10 @@ class SketchView(QGraphicsView):
         if self.tool == "node" and self.ne.key(ev):
             return
         if k == Qt.Key_Escape:
+            if self.tool == "pickline" or self.tool.startswith("bool_"):
+                self._leave_pick()
+                return
+            self.guide_sel = -1
             self.cancel()
             self.rebuild()
         elif k in (Qt.Key_Return, Qt.Key_Enter):
@@ -1089,6 +1325,10 @@ class SketchView(QGraphicsView):
             m = ev.modifiers()
             f = 10.0 if m & Qt.ShiftModifier else (0.1 if m & Qt.ControlModifier else 1.0)
             self.nudge.emit({Qt.Key_Left: -1, Qt.Key_Right: 1}.get(k, 0), {Qt.Key_Up: 1, Qt.Key_Down: -1}.get(k, 0), f)
+        elif k == Qt.Key_Delete and not self.sel and 0 <= self.guide_sel < len(self.guides):
+            del self.guides[self.guide_sel]
+            self.guide_sel = -1
+            self.viewport().update()
         elif k == Qt.Key_Delete:
             if self.sel:
                 self.sk.delete(self.sel)
@@ -1299,9 +1539,10 @@ class XformDialog(QDialog):
             lay.addLayout(f)
             lay.addWidget(self.copy)
         elif kind == "mirror":
-            self.rx = QRadioButton("Относительно оси X (по вертикали вверх-вниз)")
-            self.ry = QRadioButton("Относительно оси Y (слева-направо)")
-            self.rl = QRadioButton("Относительно выбранной линии (выберите её последней)")
+            self.rx = QRadioButton("Влево-вправо: вертикальная ось через якорь")
+            self.ry = QRadioButton("Вверх-вниз: горизонтальная ось через якорь")
+            self.rl = QRadioButton("От линии: после «OK» кликнуть линию на холсте")
+            lay.addWidget(QLabel("<i>Якорь — выбранная точка габаритной рамки на панели «Свойства» (не нулевая точка чертежа).</i>"))
             self.rx.setChecked(True)
             for r in (self.rx, self.ry, self.rl):
                 lay.addWidget(r)
@@ -1343,7 +1584,7 @@ class XformDialog(QDialog):
             return {"angle": self.ang.value(), "about": self.about.currentData(), "px": self.px.value(), "py": self.py.value(),
                     "copy": self.copy.isChecked()}
         if self.kind == "mirror":
-            return {"axis": "x" if self.rx.isChecked() else "y" if self.ry.isChecked() else "line", "copy": self.copy.isChecked()}
+            return {"axis": "lr" if self.rx.isChecked() else "ud" if self.ry.isChecked() else "line", "copy": self.copy.isChecked()}
         return {"scale": self.pct.value() / 100.0}
 
 
@@ -1453,9 +1694,9 @@ class SketchTab(QWidget):
                 ("close", self._close_sel, "<b>Замкнуть выбранные векторы</b><br>Несколько линий с близкими концами склеиваются в один контур, одиночная разомкнутая кривая замыкается прямым сегментом"),
                 ("combine", self._combine, "<b>Объединить</b><br>Собрать выбранное в один объект (выбирается и двигается целиком)"),
                 ("ungroup", self._ungroup, "<b>Разъединить</b><br>Разбить объединённый объект"),
-                ("union", lambda: self._bool("union"), "<b>Слияние</b><br>Слить пересекающиеся контуры в один (исходные заменяются)"),
-                ("diff", lambda: self._bool("diff"), "<b>Вычитание</b><br>Из первого выбранного вычесть остальные (порядок выбора важен: Shift+клик)"),
-                ("inter", lambda: self._bool("inter"), "<b>Пересечение</b><br>Создать контур на пересечении выбранных; исходные остаются"),
+                ("union", lambda: self._bool("union"), "<b>Объединение</b><br>Кликните первый объект, затем второй: второй станет суммой обоих (первый остаётся)"),
+                ("diff", lambda: self._bool("diff"), "<b>Вырез</b><br>Кликните первый объект, затем второй: первый вырежет свой контур из второго (первый остаётся)"),
+                ("inter", lambda: self._bool("inter"), "<b>Общая часть</b><br>Кликните первый объект, затем второй: второй станет общей частью обоих (первый остаётся)"),
                 ("move", self._xform_move, "<b>Сдвиг на размер…</b><br>Сдвинуть или размножить выбранное на заданную длину"),
                 ("rotate", self._xform_rotate, "<b>Поворот…</b><br>Повернуть на заданный угол вокруг точки"),
                 ("mirror", self._xform_mirror, "<b>Отражение…</b><br>Зеркало по оси X, оси Y или по выбранной линии"),
@@ -1614,6 +1855,7 @@ class SketchTab(QWidget):
         self.view.close_requested.connect(self._close_sel)
         self.view.combine_requested.connect(self._combine)
         self.view.ungroup_requested.connect(self._ungroup)
+        self.view.request_tool.connect(self._tool)
         self.view.export_requested.connect(self._export)
         self.view.import_requested.connect(self._import)
         for seq, fn in (("Ctrl+E", self._export), ("Ctrl+I", self._import)):
@@ -1752,12 +1994,8 @@ class SketchTab(QWidget):
         self.view.rebuild()
 
     def _bool(self, op: str):
-        ids = [i for i in self.view.order if i in self.view.sel]
-        n, msg = self.sk.boolean(op, ids, keep_sources=(op == "inter"))
-        self.view.sel, self.view.order = set(), []
-        self.view.ne.reset()
-        self.view.rebuild()
-        self.lb_status.setText(msg)
+        """Операция «объект с объектом»: клик по первому (он остаётся инструментом), затем по второму (он заменяется результатом)."""
+        self.view.start_bool(op)
 
     # ---------------------------------------------------------------- преобразования с точными значениями
     def _sel_ids(self):
@@ -1810,25 +2048,25 @@ class SketchTab(QWidget):
         ids = self._sel_ids()
         if not ids:
             return
-        d = XformDialog("mirror", self._sel_box(ids), self)
+        box = self._sel_box(ids)
+        d = XformDialog("mirror", box, self)
         if d.exec() != QDialog.Accepted:
             return
         v = d.values()
-        if v["axis"] == "x":
-            p0, p1, rest = (0.0, 0.0), (1.0, 0.0), ids
-        elif v["axis"] == "y":
-            p0, p1, rest = (0.0, 0.0), (0.0, 1.0), ids
-        else:                                               # по выбранной линии: последняя выбранная — ось, остальные отражаются
-            order = [i for i in self.view.order if i in ids]
-            axis = self.sk.get(order[-1]) if order else None
-            if axis is None or axis.kind not in ("line", "poly", "path") or len(ids) < 2:
-                self.lb_status.setText("Для отражения по линии выберите объект(ы) и линию-ось последней (Shift+клик).")
-                return
-            o = axis.outline(0.1)
-            p0, p1 = tuple(o[0]), tuple(o[-1])
-            rest = ids - {axis.id}
-        out = self.sk.mirror(rest, p0, p1, copy_=v["copy"])
-        self._after_xform(f"Отражено объектов: {len(out) or len(rest)}.")
+        if v["axis"] in ("lr", "ud"):                       # ось через якорь выделения, а не через ноль координат
+            ax, ay = anchor_point(box, self.props.anchor)
+            p0, p1 = ((ax, ay), (ax, ay + 1.0)) if v["axis"] == "lr" else ((ax, ay), (ax + 1.0, ay))
+            out = self.sk.mirror(ids, p0, p1, copy_=v["copy"])
+            self._after_xform(f"Отражено объектов: {len(out) or len(ids)} (ось через якорь {ax:.1f}; {ay:.1f}).")
+            return
+
+        def _do(p0, p1, ids=set(ids), cp=v["copy"]):
+            out = self.sk.mirror(ids, p0, p1, copy_=cp)
+            self._after_xform(f"Отражено объектов: {len(out) or len(ids)} относительно линии.")
+        self.view.axis_cb = _do
+        self.view.pick_exclude = set(ids)
+        self.view.set_tool("pickline")
+        self.lb_status.setText("Кликните линию, кромку контура или вспомогательную линию — относительно неё отразится выбранное. Esc — отмена.")
 
     def _xform_size(self):
         ids = self._sel_ids()

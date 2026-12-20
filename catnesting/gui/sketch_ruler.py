@@ -32,6 +32,9 @@ class Ruler(QWidget):
         else:
             self.setFixedWidth(self.SIZE)
         self.cursor_mm = None
+        self._gd = False
+        self.setCursor(Qt.SplitVCursor if horizontal else Qt.SplitHCursor)
+        self.setToolTip("Потяните на холст — появится вспомогательная линия (направляющая). Привязка к ней работает как к узлу.")
         view.viewChanged.connect(self.update)
         on_theme(self.update)
 
@@ -81,3 +84,35 @@ class Ruler(QWidget):
                     p.drawText(0, 0, label)
                     p.restore()
             k += 1
+
+    # ---- вытягивание вспомогательной линии из линейки
+    def _drag_value(self, ev):
+        vp = self.view.viewport().mapFromGlobal(ev.globalPosition().toPoint())
+        sp = self.view.mapToScene(vp)
+        v = sp.y() if self.h else sp.x()
+        if self.view.grid > 0:
+            v = round(v / self.view.grid) * self.view.grid
+        return v, self.view.viewport().rect().contains(vp)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.LeftButton and not self.view.mode3d:
+            self._gd = True
+            self.mouseMoveEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if not self._gd:
+            return
+        v, inside = self._drag_value(ev)
+        self.view.guide_preview = (("h" if self.h else "v"), v) if inside else None
+        self.view.viewport().update()
+
+    def mouseReleaseEvent(self, ev):
+        if not self._gd:
+            return
+        self._gd = False
+        v, inside = self._drag_value(ev)
+        self.view.guide_preview = None
+        if inside:
+            self.view.add_guide((("h" if self.h else "v"), v))
+        else:
+            self.view.viewport().update()

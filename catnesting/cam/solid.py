@@ -280,10 +280,14 @@ def _levels_of(paths, thickness):
 def build_solid(width: float, height: float, thickness: float, paths: list, g: float = 1.0, cap: float = 6e6,
                 tol: float = 0.04, progress=None) -> Solid:
     thickness = float(max(thickness, 0.5))
+    lv = _levels_of(paths, thickness)
+    rp = [r for v in lv.values() for _p, r, pf in v if pf]
+    if rp:                                                              # узкая фасонная фреза: стенка корпуса нужна точнее (шаг ~R/5, не грубее 1 мм)
+        g = min(g, max(min(rp) / 5.0, 0.3))
+        cap = max(cap, 2.5e7)
     while (width / g + 3) * (height / g + 3) > cap:
         g *= 1.25
     nx, ny = int(math.ceil(width / g)), int(math.ceil(height / g))
-    lv = _levels_of(paths, thickness)
     levels: list = []
     cum = None
     total = sum(len(v) for v in lv.values()) or 1

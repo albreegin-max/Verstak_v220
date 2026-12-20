@@ -529,6 +529,53 @@ class Sketch:
             o = o[:-1]
         return [ccw(o)] if len(o) >= 3 else []
 
+    def _group_region(self, ents):
+        """Область группы замкнутых контуров: внешние против часовой, вложенные (нечётная глубина) — дыры по часовой."""
+        from .boolean import ccw, points_in_region
+        loops = []
+        for e in ents:
+            if not e.is_closed():
+                continue
+            o = e.outline(0.02)
+            if len(o) > 1 and float(np.hypot(*(o[0] - o[-1]))) < 1e-9:
+                o = o[:-1]
+            if len(o) >= 3:
+                loops.append(ccw(o))
+        res = []
+        for i, lp in enumerate(loops):
+            depth = sum(1 for j, o in enumerate(loops) if j != i and bool(points_in_region(lp[:1], [o])[0]))
+            res.append(lp if depth % 2 == 0 else lp[::-1].copy())
+        return res
+
+    def boolean_pair(self, op: str, first_ids, second_ids):
+        """Первый («инструмент») остаётся на месте, второй заменяется результатом:
+        diff — из второго вычесть первый; union — второй становится суммой; inter — общей частью.
+        Возвращает (сколько контуров, сообщение, id новых объектов)."""
+        from .boolean import combine
+        fe = [e for e in (self.get(i) for i in first_ids) if e is not None]
+        se = [e for e in (self.get(i) for i in second_ids) if e is not None]
+        A, B = self._group_region(fe), self._group_region(se)
+        if not A or not B:
+            return 0, "Нужны два замкнутых контура (разомкнутые — «Склеить концы»).", set()
+        acc = combine(op, B, A)
+        if not acc:
+            return 0, {"diff": "Результат пуст: второй объект целиком внутри первого — вырезать нечего.",
+                       "inter": "Объекты не пересекаются."}.get(op, "Результат пуст."), set()
+        self.snapshot()
+        layer = se[0].layer
+        kill = {e.id for e in se}
+        self.entities = [e for e in self.entities if e.id not in kill]
+        g = max([e.group for e in self.entities] + [0]) + 1 if len(acc) > 1 else 0
+        ids = set()
+        for lp in acc:
+            ne = Entity("poly", layer, [tuple(map(float, p)) for p in lp], [0.0] * len(lp), True)
+            ne.id = self._next
+            ne.group = g
+            self._next += 1
+            self.entities.append(ne)
+            ids.add(ne.id)
+        return len(ids), f"Готово: объектов {len(ids)}" + (" (контур с дырами — один объект)." if len(ids) > 1 else "."), ids
+
     def boolean(self, op: str, ids_ordered, keep_sources: bool = False) -> tuple[int, str]:
         """op: union | diff | inter. ids_ordered — в порядке выбора: при вычитании из первого вычитаются остальные.
         Возвращает (сколько контуров создано, сообщение)."""
@@ -544,21 +591,26 @@ class Sketch:
             acc = combine(op, acc, r)
             if not acc and op != "inter":
                 break
+        if not acc:                                                    # ничего не получилось — исходные контуры НЕ трогаем
+            if op == "inter":
+                return 0, "Результат пуст: контуры не пересекаются."
+            return 0, ("Результат пуст: первый контур целиком внутри вычитаемых. Порядок выбора важен — сначала тот, "
+                       "из которого вычитаем (Shift+клик).") if op == "diff" else "Результат пуст."
         self.snapshot()
         layer = shut[0].layer
         if not keep_sources:
             kill = {e.id for e in shut}
             self.entities = [e for e in self.entities if e.id not in kill]
+        g = max([e.group for e in self.entities] + [0]) + 1 if len(acc) > 1 else 0
         made = 0
         for lp in acc:
             ne = Entity("poly", layer, [tuple(map(float, p)) for p in lp], [0.0] * len(lp), True)
             ne.id = self._next
+            ne.group = g                                               # деталь с дырами — один объект (внешний контур + дыры)
             self._next += 1
             self.entities.append(ne)
             made += 1
-        if not made:
-            return 0, "Результат пуст: контуры не пересекаются." if op == "inter" else "Результат пуст."
-        return made, f"Создано контуров: {made}."
+        return made, f"Создано контуров: {made}" + (" (один объект с дырами)." if made > 1 else ".")
 
     # ------------------------------------------------------------ толщина материала и «глухое/сквозное»
     def blind_report(self, old_t: float, new_t: float) -> list[str]:
