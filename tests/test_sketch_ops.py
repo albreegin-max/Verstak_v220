@@ -44,3 +44,45 @@ def test_resize_and_region():
     assert abs(sk.get(r.id).bbox()[2] - 20) < 1e-9
     ids = sk.add_region(slot_along([(0, 0), (50, 0)], 8), "NZ_5", tool="v90")
     assert sk.get(ids[0]).tool == "v90" and "NZ_5" in sk.layers
+
+
+def test_boolean_diff_hole_is_one_object_and_empty_keeps_sources():
+    from catnesting.sketch.model import Entity, Sketch
+
+    def rect(x0, y0, x1, y1):
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    sk = Sketch("t")
+    a = sk.add(Entity("poly", "FK_16", rect(0, 0, 100, 100), [0] * 4, True), snap=False)
+    b = sk.add(Entity("poly", "FK_16", rect(20, 20, 80, 80), [0] * 4, True), snap=False)
+    n, _ = sk.boolean("diff", [b.id, a.id])                    # из малого вычли большой — пусто: исходные целы
+    assert n == 0 and len(sk.entities) == 2
+    n, _ = sk.boolean("diff", [a.id, b.id])
+    assert n == 2 and len({e.group for e in sk.entities}) == 1 and sk.entities[0].group != 0
+
+
+def test_boolean_pair_first_cuts_second_and_stays():
+    from catnesting.sketch.model import Entity, Sketch
+
+    def rect(x0, y0, x1, y1):
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    sk = Sketch("t")
+    big = sk.add(Entity("poly", "FK_16", rect(0, 0, 100, 100), [0] * 4, True), snap=False)
+    hole = sk.add(Entity("poly", "FK_16", rect(20, 20, 80, 80), [0] * 4, True), snap=False)
+    n, msg, new = sk.boolean_pair("diff", {hole.id}, {big.id})       # первый (малый) вырезает из второго (большого)
+    assert n == 2 and len(new) == 2
+    assert sk.get(hole.id) is not None and sk.get(big.id) is None     # первый остался, второй заменён
+    assert len({sk.get(i).group for i in new}) == 1                   # деталь с дырой — один объект
+    n2, _msg, _ = sk.boolean_pair("diff", {sk.get(next(iter(new))).id}, {hole.id})
+    assert n2 >= 0
+    # первый шире второго — вырезать нечего, ничего не пропадает
+    sk2 = Sketch("t")
+    a = sk2.add(Entity("poly", "FK_16", rect(0, 0, 100, 100), [0] * 4, True), snap=False)
+    b = sk2.add(Entity("poly", "FK_16", rect(20, 20, 80, 80), [0] * 4, True), snap=False)
+    n, _m, _ = sk2.boolean_pair("diff", {a.id}, {b.id})
+    assert n == 0 and len(sk2.entities) == 2
+    # объединение: второй становится суммой
+    sk3 = Sketch("t")
+    a = sk3.add(Entity("poly", "FK_16", rect(0, 0, 60, 60), [0] * 4, True), snap=False)
+    b = sk3.add(Entity("poly", "FK_16", rect(40, 0, 100, 60), [0] * 4, True), snap=False)
+    n, _m, new = sk3.boolean_pair("union", {a.id}, {b.id})
+    assert n == 1 and sk3.get(a.id) is not None and abs(sk3.get(next(iter(new))).bbox()[2] - 100) < 1e-6
