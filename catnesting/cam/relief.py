@@ -22,6 +22,7 @@ class Relief:
     g: float
     H: np.ndarray            # (ny+1, nx+1): высота материала в узлах сетки; T — не тронуто
     T: float
+    rat: object = None       # (ny+1,nx+1): расстояние до оси / радиус фрезы (min по проходам); ≤1 — внутри следа фрезы
 
     def height_at(self, P) -> np.ndarray:
         """Высота рельефа в точках P (m,2) (билинейно); вне области — T."""
@@ -46,6 +47,9 @@ class Relief:
             return np.zeros((0, 4, 3))
         a, b, c, d = H[:-1, :-1], H[:-1, 1:], H[1:, 1:], H[1:, :-1]
         cut = (np.minimum(np.minimum(a, b), np.minimum(c, d)) < T - eps)
+        if self.rat is not None:                               # только внутри следа фрезы; вертикальные стенки выше — ступенчатое тело (solid)
+            r = self.rat
+            cut &= (r[:-1, :-1] + r[:-1, 1:] + r[1:, 1:] + r[1:, :-1]) / 4.0 <= 1.0
         jj, ii = np.nonzero(cut)
         if not len(jj):
             return np.zeros((0, 4, 3))
@@ -119,6 +123,7 @@ def build_relief(width: float, height: float, thickness: float, paths, max_nodes
     g = max(0.25, math.sqrt((x1 - x0) * (y1 - y0) / max_nodes), min(rr) / 6.0)        # шаг ≈ радиус/6: канавка ~12 граней в ширину
     nx, ny = int(math.ceil((x1 - x0) / g)) + 1, int(math.ceil((y1 - y0) / g)) + 1
     H = np.full((ny, nx), T, np.float32)
+    RAT = np.full((ny, nx), np.inf, np.float32)
     for k, (poly, z0, tool) in enumerate(passes):
         R = tool.diameter / 2.0
         pts = _densify(poly, g / 3.0)
@@ -134,10 +139,13 @@ def build_relief(width: float, height: float, thickness: float, paths, max_nodes
         tree = cKDTree(pts)
         d, _ = tree.query(np.stack([XX.ravel(), YY.ravel()], 1), distance_upper_bound=R + 1e-6)
         d = d.reshape(XX.shape)
-        h = np.where(np.isfinite(d), z0 + tool.profile_h(np.where(np.isfinite(d), d, 0.0)), np.inf)
+        fin = np.isfinite(d)
+        h = np.where(fin, z0 + tool.profile_h(np.minimum(np.where(fin, d, 0.0), R)), np.inf)   # d>R: стенка цилиндра фрезы — отдельно (solid)
         sub = H[j0:j1, i0:i1]
         np.minimum(sub, np.where(np.isfinite(h), h, T).astype(np.float32), out=sub)
+        rs = RAT[j0:j1, i0:i1]
+        np.minimum(rs, np.where(fin, d / R, np.inf).astype(np.float32), out=rs)
         if progress:
             progress(k + 1, len(passes))
     np.clip(H, 0.0, T, out=H)
-    return Relief(x0, y0, g, H, T)
+    return Relief(x0, y0, g, H, T, RAT)

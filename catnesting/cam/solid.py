@@ -238,7 +238,7 @@ def _levels_of(paths, thickness):
     """{уровень дна: [ломаные оси фрезы с радиусом]} по рабочим ходам на конечной глубине каждой траектории."""
     res: dict = {}
     for p in paths:
-        if not p.enabled or p.tool.is_profile:                              # фасонные — гладкий рельеф (cam.relief)
+        if not p.enabled:
             continue
         moves = path_moves(p)
         zs = [m.z for m in moves if m.kind == "feed" and m.z is not None]
@@ -247,7 +247,13 @@ def _levels_of(paths, thickness):
         zmin = min(zs)
         base_lvl = max(thickness + zmin, 0.0)
         r = p.tool.diameter / 2.0
-        steps = p.tool.profile_steps(24) if p.tool.is_profile else [(0.0, r)]     # фасонная: ступени профиля на разной высоте
+        if p.tool.is_profile:                                               # скос профиля — гладкий рельеф (cam.relief);
+            hR = float(p.tool.profile_h(r))                                 # здесь — только вертикальная стенка корпуса фрезы выше края профиля
+            if not math.isfinite(hR) or base_lvl + hR >= thickness - 0.05:
+                continue
+            steps = [(hR, r)]
+        else:
+            steps = [(0.0, r)]
         x = y = 0.0
         z = 50.0
         poly = []

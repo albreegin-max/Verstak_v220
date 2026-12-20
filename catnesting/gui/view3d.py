@@ -465,12 +465,10 @@ class Canvas3D(QWidget):
         if not len(idx):
             return
         order = np.argsort(-yr.mean(1))
-        light = np.array([-0.35, -0.45, 0.82])
-        light /= np.linalg.norm(light)
-        a, e = math.radians(self.az), math.radians(self.el)          # свет едет вместе с камерой (как у стенок)
-        lx = light[0] * math.cos(-a) - light[1] * math.sin(-a)
-        ly = light[0] * math.sin(-a) + light[1] * math.cos(-a)
-        d = np.clip(N[idx, 0] * lx + N[idx, 1] * ly + N[idx, 2] * light[2], 0.0, 1.0)
+        a, e = math.radians(self.az), math.radians(self.el)          # свет от камеры (как у стенок)
+        V = np.array([-math.sin(a) * math.cos(e), -math.cos(a) * math.cos(e), math.sin(e)])
+        Ni = N[idx]
+        d = np.clip(0.65 * np.abs(Ni @ V) + 0.35 * Ni[:, 2], 0.0, 1.0)
         bins = np.minimum((d * 23.99).astype(int), 23)
         base = (176, 134, 82)
         cols = []
