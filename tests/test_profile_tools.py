@@ -49,7 +49,7 @@ def test_solid_has_sloped_levels():
     t = Tool(kind="v_bit", diameter=10, angle=90, rel_offset=-3.0, step_z=10.0)
     p = default_path(_sq(), t, 10.0, op="cut", side="out", depth=3.0, single_pass=True)
     sol = build_solid(200, 200, 10.0, [p])
-    assert len(sol.levels) >= 4
+    assert sol.relief is not None and sol.relief.H.min() < 10.0 - 0.5
 
 
 def test_tool_roundtrip_and_not_suggested():

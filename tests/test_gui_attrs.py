@@ -37,3 +37,27 @@ def _check(fname):
 def test_self_attrs_defined():
     bad = [x for f in ("cam_tab.py", "sketch_tab.py", "sketch_props.py", "node_edit.py", "sketch_ruler.py", "sketch_panels.py", "profile_editor.py") for x in _check(f)]
     assert not bad, bad
+
+
+def test_init_no_use_before_assign():
+    """В __init__ нельзя вызывать self.X.метод(), пока self.X не создан (так упала вкладка ЧПУ в 0.53.2: View3D.cv)."""
+    bad = []
+    for f in sorted(os.listdir(GUI)):
+        if not f.endswith(".py"):
+            continue
+        tree = ast.parse(open(os.path.join(GUI, f), encoding="utf-8").read())
+        for c in [n for n in tree.body if isinstance(n, ast.ClassDef)]:
+            for m in c.body:
+                if not (isinstance(m, ast.FunctionDef) and m.name == "__init__"):
+                    continue
+                first = {}
+                for n in ast.walk(m):
+                    if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "self" and isinstance(n.ctx, ast.Store):
+                        first[n.attr] = min(first.get(n.attr, 10 ** 9), n.lineno)
+                lam = [(x.lineno, getattr(x, "end_lineno", x.lineno)) for x in ast.walk(m) if isinstance(x, ast.Lambda)]
+                for n in ast.walk(m):
+                    if (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Attribute) and isinstance(n.value.value, ast.Name)
+                            and n.value.value.id == "self" and n.value.attr in first and n.lineno < first[n.value.attr]
+                            and not any(a <= n.lineno <= b for a, b in lam)):
+                        bad.append(f"{f}:{n.lineno} {c.name}.{n.value.attr}")
+    assert not bad, bad

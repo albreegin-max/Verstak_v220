@@ -36,4 +36,4 @@ def test_import_dxf_and_solid(tmp_path):
     L = Loop(0, 0, "outer", np.array([[50, 50], [150, 50], [150, 150], [50, 150]], float), "д", part=0)
     p = default_path(L, t, 16.0, op="cut", side="out", depth=3.0, single_pass=True)
     sol = build_solid(200, 200, 16.0, [p])
-    assert len(sol.levels) >= 3
+    assert sol.relief is not None and sol.relief.H.min() < 16.0 - 0.5

@@ -67,3 +67,16 @@ def test_resize_without_snapshot_keeps_history():
     assert abs((b[2] - b[0]) - 20) < 1e-6 and abs((b[3] - b[1]) - 10) < 1e-6
     sk.resize({r.id}, 0.5, 1.0, 0, 0)
     assert len(sk._undo) == n + 1
+
+
+def test_hidden_and_move_to_layer():
+    sk = Sketch()
+    a = sk.add(rect_entity(0, 0, 10, 10))
+    b = sk.add(rect_entity(20, 0, 30, 10))
+    assert len(sk.paths()) == 2
+    assert sk.set_hidden({a.id}, True) == 1
+    assert len(sk.paths()) == 1 and len(sk.paths(visible_only=False)) == 2
+    sk.undo()
+    assert not sk.get(a.id).hidden
+    sk.layers.setdefault("L2", type(next(iter(sk.layers.values())))("L2"))
+    assert sk.move_to_layer({b.id}, "L2") == 1 and sk.get(b.id).layer == "L2"
