@@ -24,7 +24,7 @@ def test_profile_tool_not_stepped_but_relief():
     s = solid.build_solid(200, 200, 16.0, [_vpath()])
     assert not s.levels
     assert s.relief is not None and len(s.rquads) > 100
-    assert s.relief.H.min() < 16.0 - 1.0
+    assert s.relief.zmin < 16.0 - 1.0
 
 
 def test_relief_depth_and_rounded_corner():
