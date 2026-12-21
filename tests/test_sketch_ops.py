@@ -86,3 +86,20 @@ def test_boolean_pair_first_cuts_second_and_stays():
     b = sk3.add(Entity("poly", "FK_16", rect(40, 0, 100, 60), [0] * 4, True), snap=False)
     n, _m, new = sk3.boolean_pair("union", {a.id}, {b.id})
     assert n == 1 and sk3.get(a.id) is not None and abs(sk3.get(next(iter(new))).bbox()[2] - 100) < 1e-6
+
+
+def test_union_of_nested_objects_is_one_hollow_object():
+    from catnesting.sketch.model import Entity, Sketch
+
+    def rect(x0, y0, x1, y1):
+        return Entity(kind="poly", pts=[(x0, y0), (x1, y0), (x1, y1), (x0, y1)], bulges=[0] * 4, closed=True)
+    sk = Sketch()
+    sk.add(rect(0, 0, 100, 80))
+    sk.add(rect(30, 20, 70, 60))
+    n, _msg = sk.boolean("union", {e.id for e in sk.entities})
+    assert n == 2 and len(sk.entities) == 2 and sk.entities[0].group == sk.entities[1].group != 0     # рамка с дырой — один объект
+    sk2 = Sketch()                                                                                   # частичное перекрытие — обычная сумма
+    sk2.add(rect(0, 0, 50, 50))
+    sk2.add(rect(30, 30, 80, 80))
+    n2, _ = sk2.boolean("union", {e.id for e in sk2.entities})
+    assert n2 == 1 and len(sk2.entities) == 1
