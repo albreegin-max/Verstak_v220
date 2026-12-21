@@ -26,7 +26,7 @@ def _arc_pts(p0, p1, r: float, tol: float) -> list:
     return [(cx + R * math.cos(a0 + da * k / n), cy + R * math.sin(a0 + da * k / n)) for k in range(1, n + 1)]
 
 
-def flatten(nodes, tol: float = 0.02) -> list:
+def flatten(nodes, tol: float = 0.004) -> list:
     """Узлы → профиль [[ρ, h], …] для фрезы: дуги разбиты на отрезки, кончик (минимальная высота) сдвинут на h=0,
     в начале всегда есть точка на оси (ρ=0)."""
     pts: list = []
@@ -73,7 +73,7 @@ def validate(nodes, D: float, H: float, shank_d: float = 0.0, total: float = 0.0
     out = []
     if len(nodes) < 2:
         return [("err", "Нужно минимум две точки.")]
-    prof = flatten(nodes)
+    prof = flatten(nodes, 0.02)                                 # для проверки хватает грубее (быстро при живой правке)
     if len(prof) < 2:
         return [("err", "Точки совпадают.")]
     R = max(p[0] for p in prof)

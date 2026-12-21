@@ -238,6 +238,10 @@ def _draw(name: str, p: QPainter):
         p.setPen(_pen(ACC, 1.8))
         p.drawLine(QPointF(14, 13), QPointF(3, 24))
         p.drawPolyline(QPolygonF([QPointF(3, 16), QPointF(3, 24), QPointF(11, 24)]))
+    elif name == "image":
+        p.drawRect(QRectF(3.5, 5.5, 21, 17))
+        p.drawPolyline(QPolygonF([QPointF(4, 21), QPointF(10, 13), QPointF(15, 18), QPointF(18, 15), QPointF(24, 21)]))
+        _dot(p, 19, 10, ACC, 2.2)
     elif name == "save":
         p.drawRect(QRectF(4.5, 4.5, 19, 19))
         p.drawRect(QRectF(9.5, 4.5, 9, 7))

@@ -5,6 +5,8 @@
 Результат: список [ρ, h] — радиус от оси и высота над кончиком, вдоль линии."""
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from ..formats.dxf_reader import read_dxf
@@ -93,3 +95,142 @@ def envelope(profile, n: int = 400):
             hh = a[1] + t * (b[1] - a[1])
         h[m] = np.minimum(h[m], hh)
     return grid, h
+
+
+# ------------------------------------------------------------------ узлы с настоящими дугами
+AXES = ("auto", "right", "left", "zero")
+
+
+def _elems(segs, tol: float = 0.004):
+    """Сегменты чертежа → элементы (p0, p1, R): R=0 прямая; R≠0 круговая дуга (R>0 — центр слева по ходу). Дуги >150° режутся."""
+    from ..core.geometry import EllipseSeg, LineSeg
+    out = []
+    for s in segs:
+        if isinstance(s, LineSeg):
+            a, b = np.asarray(s.start(), float), np.asarray(s.end(), float)
+            if float(np.hypot(*(b - a))) > 1e-9:
+                out.append((a, b, 0.0))
+            continue
+        circ = isinstance(s, EllipseSeg) and abs(float(np.hypot(*s.u)) - float(np.hypot(*s.v))) < 1e-6 * max(1.0, float(np.hypot(*s.u))) \
+            and not s.is_full()
+        if circ:
+            r = float(np.hypot(*s.u))
+            ccw = (float(s.u[0] * s.v[1] - s.u[1] * s.v[0]) > 0) == (s.t1 > s.t0)
+            sweep = abs(s.t1 - s.t0)
+            n = max(1, int(math.ceil(sweep / math.radians(150))))
+            ts = np.linspace(s.t0, s.t1, n + 1)
+            pts = s.point(ts)
+            for k in range(n):
+                out.append((pts[k], pts[k + 1], r if ccw else -r))
+            continue
+        f = np.asarray(s.flatten(tol), float)
+        for a, b in zip(f[:-1], f[1:]):
+            if float(np.hypot(*(b - a))) > 1e-9:
+                out.append((a, b, 0.0))
+    return out
+
+
+def _chain_elems(el):
+    """Склеить элементы в одну цепочку: старт — конец, ближайший к низу чертежа; следующий — ближайший по концам."""
+    el = list(el)
+    if not el:
+        return []
+    ends = [(i, e) for i in range(len(el)) for e in (0, 1)]
+
+    def free(i, e):                                                  # конец, к которому ничего не примыкает
+        q = el[i][e]
+        return not any(j != i and float(np.hypot(*(el[j][k] - q))) < 1e-3 for j in range(len(el)) for k in (0, 1))
+    cand = [ie for ie in ends if free(*ie)] or ends
+    si, se = min(cand, key=lambda ie: (abs(el[ie[0]][ie[1]][0]), el[ie[0]][ie[1]][1]))   # свободный конец у оси, ниже
+    a = el.pop(si)
+    cur = a if se == 0 else (a[1], a[0], -a[2])
+    out = [cur]
+    while el:
+        tail = out[-1][1]
+        best, bd, brev = None, 1e18, False
+        for k, e in enumerate(el):
+            for rev, q in ((False, e[0]), (True, e[1])):
+                d = float(np.hypot(*(q - tail)))
+                if d < bd:
+                    best, bd, brev = k, d, rev
+        e = el.pop(best)
+        out.append((e[1], e[0], -e[2]) if brev else e)
+    return out
+
+
+def profile_nodes_from_segments(segs, axis="auto"):
+    """Сегменты чертежа → (узлы [[ρ, h, R], …], как определили ось). axis: auto | right | left | zero | число (X оси).
+    right — рисовали ЛЕВУЮ половину, ось справа (по самой правой точке); left — правую половину, ось слева;
+    zero — ось X=0 (если линия пересекает ось — складывается)."""
+    el = _elems(segs)
+    if not el:
+        raise ValueError("В чертеже не нашлось линий профиля.")
+    xs = np.array([p[0] for e in el for p in (e[0], e[1])])
+    ys = np.array([p[1] for e in el for p in (e[0], e[1])])
+    x0, x1 = float(xs.min()), float(xs.max())
+    how = axis
+    if axis == "auto":
+        if x0 < -1e-6 < 1e-6 < x1:
+            how = "zero"
+        elif x0 >= -1e-6 and x0 < 1e-3:
+            how = "zero"
+        elif x1 <= 1e-6 and x1 > -1e-3:
+            how = "zero"
+        else:
+            how = "right"
+    if isinstance(how, (int, float)):
+        ax, flip = float(how), False
+        flip = x1 <= ax + 1e-9
+    elif how == "right":
+        ax, flip = x1, True
+    elif how == "left":
+        ax, flip = x0, False
+    else:
+        ax = 0.0
+        flip = x1 <= 1e-9
+        if x0 < -1e-6 < 1e-6 < x1:                                   # пересекает ось — старый путь: складываем по |x|
+            pr = profile_from_polylines([np.array([e[0] for e in el] + [el[-1][1]])] if False else
+                                        [np.array([e[0], e[1]]) for e in el])
+            return [[r, h, 0.0] for r, h in pr], "по оси X=0 (сложено)"
+    out = []
+    for p0, p1, R in el:
+        q0 = np.array([(ax - p0[0]) if flip else (p0[0] - ax), p0[1]])
+        q1 = np.array([(ax - p1[0]) if flip else (p1[0] - ax), p1[1]])
+        out.append((q0, q1, -R if flip else R))
+    ch = _chain_elems([(a, b, r) for a, b, r in out])
+    # цепочка должна начинаться у оси: если конец ближе к оси — развернуть
+    if ch[-1][1][0] < ch[0][0][0] - 1e-9 and abs(ch[-1][1][0]) < abs(ch[0][0][0]):
+        ch = [(b, a, -r) for a, b, r in reversed(ch)]
+    h0 = min(min(e[0][1], e[1][1]) for e in ch)
+    nodes = [[round(float(ch[0][0][0]), 4), round(float(ch[0][0][1] - h0), 4), 0.0]]
+    for a, b, r in ch:
+        gap = float(np.hypot(*(a - np.array([nodes[-1][0], nodes[-1][1] + h0]))))
+        if gap > 1e-3:                                               # разрыв линии — соединяем прямой
+            nodes.append([round(float(a[0]), 4), round(float(a[1] - h0), 4), 0.0])
+        nodes.append([round(float(b[0]), 4), round(float(b[1] - h0), 4), round(float(r), 4) + 0.0])
+    nodes = [[max(n[0], 0.0) + 0.0, n[1] + 0.0, n[2] + 0.0] for n in nodes]
+    name = {"right": "справа (рисовали левую половину)", "left": "слева (правая половина)", "zero": "X = 0"}.get(how, f"X = {ax:g}")
+    return nodes, name
+
+
+def profile_nodes_from_dxf(path: str, axis="auto"):
+    raw = read_dxf(path)
+    segs = [s for p in raw.paths for s in p.segments]
+    return profile_nodes_from_segments(segs, axis)
+
+
+def nodes_to_left_poly(nodes):
+    """Узлы профиля [[ρ, h, R], …] → левая половина для эскиза: вершины (−ρ, h) и выпуклости полилинии (bulge) на каждую вершину."""
+    pts = [(-float(n[0]), float(n[1])) for n in nodes]
+    bul = [0.0] * len(pts)
+    for i in range(1, len(nodes)):
+        r = float(nodes[i][2]) if len(nodes[i]) > 2 else 0.0
+        if abs(r) < 1e-9:
+            continue
+        c = math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
+        if c < 1e-9:
+            continue
+        R = max(abs(r), c / 2.0)
+        th = 2.0 * math.asin(min(c / (2.0 * R), 1.0))
+        bul[i - 1] = -math.copysign(math.tan(th / 4.0), r)            # зеркало по X меняет направление дуги
+    return pts, bul

@@ -89,6 +89,14 @@ class CornersPanel(QWidget):
         if v.tool == "node" and v.ne.sel and v.ne.is_path():
             only = set(v.ne.sel)
             ents = [v.ne.ent()]
+        joined = 0
+        if len(ents) >= 2 and not (v.tool == "node" and only is not None):       # отдельные линии, сходящиеся концами, сначала склеиваем в одну ломаную
+            ids = {e.id for e in ents}
+            joined = self.tab.sk.join_open(0.05, ids)
+            if joined:
+                v.sel = (v.sel - ids) | set(self.tab.sk.joined_ids) | {i for i in ids if self.tab.sk.get(i) is not None}
+                v.order = [i for i in v.order if i in v.sel]
+                ents = [e for e in self.tab.sk.entities if e.id in v.sel]
         self.tab.sk.snapshot()
         n = 0
         for e in ents:
@@ -96,8 +104,8 @@ class CornersPanel(QWidget):
         if v.tool == "node":
             v.ne.sel, v.ne.seg = set(), None
         v.rebuild()
-        self.note.setText(f"Обработано углов: {n}." if n else "Подходящих углов нет: углы берутся между двумя прямыми сегментами "
-                          "(окружности, дуги и места рядом с дугами пропускаются; слишком большой радиус урезается).")
+        self.note.setText((f"Склеено линий в ломаную: {joined}. " if joined else "") + (f"Обработано углов: {n}." if n else "Подходящих углов нет: углы берутся между двумя прямыми сегментами "
+                          "(окружности, дуги и места рядом с дугами пропускаются; слишком большой радиус урезается)."))
         self.tab.lb_status.setText(self.note.text())
 
 

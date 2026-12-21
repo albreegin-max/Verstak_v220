@@ -45,6 +45,7 @@ class Tool:
     total_len: float = 0.0                  # общая длина фрезы, мм
     profile: list = field(default_factory=list)   # свой профиль: [[ρ, h], ...] вдоль сечения режущей части (из DXF)
     rel_inner: bool = False                 # смещение считать от внутреннего диаметра, а не от наружного
+    image: str = ""                        # картинка фрезы (PNG, base64, до 256 px) — для списка и окна фрезы
     clockwise: bool = False                 # направление вращения/обхода: False — против часовой (встречное)
     materials: list = field(default_factory=lambda: ["ЛДСП", "МДФ", "Фанера"])   # группы материалов для авто/полуавто
 

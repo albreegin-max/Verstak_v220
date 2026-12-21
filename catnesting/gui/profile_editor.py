@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHBoxLayout,
-                               QInputDialog, QLabel, QMenu, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QInputDialog, QLabel, QMenu, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from ..cam import profile_edit as pe
 
@@ -410,7 +410,28 @@ class ProfileEditor(QDialog):
         head.addStretch(1)
         root.addLayout(head)
         body = QHBoxLayout()
-        left = QVBoxLayout()
+        self.tabs = QTabWidget()
+        # --- вкладка «Рисование»: настоящий эскиз; рисуем ЛЕВУЮ половину слева от оси (вертикаль X=0), справа показан зеркальный призрак
+        from .sketch_tab import SketchTab
+        self.sk_tab = SketchTab()
+        self.sk_tab.view.guides.append(("v", 0.0))
+        self.sk_tab.view.mirror_x = 0.0
+        self.sk_tab.view.grid = 0.5
+        self.sk_tab.view.gw, self.sk_tab.view.gh = 400.0, 300.0
+        pg = QWidget()
+        pl = QVBoxLayout(pg)
+        pl.setContentsMargins(0, 0, 0, 0)
+        hint0 = QLabel("Рисуйте ЛЕВУЮ половину сечения от оси (вертикаль X=0): низ — кончик фрезы, вверх — режущая часть. "
+                       "Оранжевым справа — зеркало, т.е. получившийся паз. Линии, дуги, скругление углов, узлы, привязки, "
+                       "импорт DXF и картинка-подложка (кнопка с картинкой) — как в эскизе.")
+        hint0.setWordWrap(True)
+        pl.addWidget(hint0)
+        pl.addWidget(self.sk_tab, 1)
+        self.tabs.addTab(pg, "Рисование (как в эскизе)")
+        pt = QWidget()
+        left = QVBoxLayout(pt)
+        left.setContentsMargins(0, 0, 0, 0)
+        self.tabs.addTab(pt, "Точки и таблица")
         self.cv = EditCanvas(self)
         left.addWidget(self.cv, 1)
         self.table = QTableWidget(0, 4)
@@ -431,7 +452,7 @@ class ProfileEditor(QDialog):
             b.setFocusPolicy(Qt.NoFocus)
             row.addWidget(b)
         left.addLayout(row)
-        body.addLayout(left, 3)
+        body.addWidget(self.tabs, 3)
         right = QVBoxLayout()
         self.pv_sil = Preview("sil", "Фреза в сечении")
         self.pv_cut = Preview("cut", "Результат реза в материале")
@@ -466,6 +487,59 @@ class ProfileEditor(QDialog):
         self.ck_snap.toggled.connect(self._params)
         self._fill_table()
         self._refresh()
+        self._sk_busy = False
+        self._to_sketch()
+        QTimer.singleShot(200, self.sk_tab.view.fit)
+        self.sk_tab.view.changed.connect(self._from_sketch)
+        self.tabs.currentChanged.connect(self._tab_changed)
+
+    # ---- связь с эскизом
+    def _to_sketch(self):
+        """Текущие узлы → ломаная с дугами слева от оси в эскизе (старый рисунок заменяется)."""
+        from ..cam.profile_dxf import nodes_to_left_poly
+        from ..sketch.model import Entity
+        self._sk_busy = True
+        try:
+            sk, v = self.sk_tab.sk, self.sk_tab.view
+            sk.entities.clear()
+            v.sel.clear()
+            if len(self.nodes) >= 2:
+                pts, bul = nodes_to_left_poly(self.nodes)
+                sk.add(Entity(kind="poly", pts=pts, bulges=bul, closed=False), snap=False)
+            v.rebuild()
+        finally:
+            self._sk_busy = False
+
+    def _from_sketch(self):
+        """Эскиз изменился → узлы профиля (живое обновление предпросмотров)."""
+        if self._sk_busy or self.tabs.currentIndex() != 0:
+            return
+        from ..cam.profile_dxf import profile_nodes_from_segments
+        segs = [s for e in self.sk_tab.sk.entities if not e.hidden for s in e.segments()]
+        if not segs:
+            return
+        try:
+            nodes, _how = profile_nodes_from_segments(segs, "zero")
+        except Exception:  # noqa: BLE001
+            return
+        if len(nodes) < 2:
+            return
+        self.nodes[:] = nodes
+        pr = pe.flatten(nodes)
+        for sp, v in ((self.sp_D, 2.0 * max(p[0] for p in pr)), (self.sp_H, max(p[1] for p in pr))):
+            if v > sp.value():
+                sp.blockSignals(True)
+                sp.setValue(v + 1e-6)
+                sp.blockSignals(False)
+        self.D, self.H = self.sp_D.value(), self.sp_H.value()
+        self.cv.sel = -1
+        self._fill_table()
+        self._refresh()
+
+    def _tab_changed(self, i: int):
+        if i == 0:                                  # вернулись к рисованию — показать то, что правили точками
+            self._to_sketch()
+            self.sk_tab.view.fit()
 
     # ---- результат
     def get(self):
@@ -489,24 +563,31 @@ class ProfileEditor(QDialog):
         self._changed()
 
     def _import_dxf(self):
-        from PySide6.QtWidgets import QFileDialog, QMessageBox
-        from ..cam.profile_dxf import profile_from_dxf
+        from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
+        from ..cam.profile_dxf import profile_nodes_from_dxf
         path, _ = QFileDialog.getOpenFileName(self, "Профиль фрезы (DXF)", "", "Чертежи DXF (*.dxf);;Все файлы (*)")
         if not path:
             return
+        opts = [("Определить автоматически", "auto"), ("Ось справа — нарисована левая половина", "right"),
+                ("Ось слева — нарисована правая половина", "left"), ("Ось в X = 0 (линия может пересекать ось)", "zero")]
+        names = [o[0] for o in opts]
+        pick, ok = QInputDialog.getItem(self, "Профиль фрезы", "Где в чертеже ось вращения фрезы?", names, 0, False)
+        if not ok:
+            return
         try:
-            pr = profile_from_dxf(path)
+            nodes, how = profile_nodes_from_dxf(path, dict(opts)[pick])
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "Профиль фрезы", f"Не удалось прочитать профиль: {exc}")
             return
+        pr = pe.flatten(nodes)
         R = max(p[0] for p in pr)
         Hp = max(p[1] for p in pr)
-        for sp, v in ((self.sp_D, max(2.0 * R, 1.0)), (self.sp_H, max(Hp, self.sp_H.value(), 0.5))):
+        for sp, v in ((self.sp_D, max(2.0 * R, 1.0)), (self.sp_H, max(Hp, 0.5))):
             sp.blockSignals(True)
             sp.setValue(v)
             sp.blockSignals(False)
         self.D, self.H = self.sp_D.value(), self.sp_H.value()
-        self.nodes[:] = pe.nodes_from_profile(pr)
+        self.nodes[:] = nodes
         self.cv.sel = -1
         self._changed()
 

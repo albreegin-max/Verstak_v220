@@ -277,11 +277,25 @@ def _levels_of(paths, thickness):
     return res
 
 
+def _profile_footprints(paths, thickness):
+    """След фасонных фрез на верхней грани: радиус ρ, где поверхность фрезы ещё ниже верха плиты."""
+    from .relief import profile_passes
+    out = []
+    for poly, z0, tool in profile_passes(paths, thickness):
+        R = tool.diameter / 2.0
+        rho = np.linspace(0.0, R, 400)
+        ok = (z0 + tool.profile_h(rho)) < thickness - 0.01
+        if ok.any():
+            out.append((poly, float(rho[ok].max()) + 0.05))
+    return out
+
+
 def build_solid(width: float, height: float, thickness: float, paths: list, g: float = 1.0, cap: float = 6e6,
                 tol: float = 0.04, progress=None) -> Solid:
     thickness = float(max(thickness, 0.5))
     lv = _levels_of(paths, thickness)
-    rp = [r for v in lv.values() for _p, r, pf in v if pf]
+    fp = _profile_footprints(paths, thickness)                          # [(ломаная, радиус следа на верхней грани)] фасонных проходов
+    rp = [r for v in lv.values() for _p, r, pf in v if pf] + [r for _q, r in fp]
     if rp:                                                              # узкая фасонная фреза: стенка корпуса нужна точнее (шаг ~R/5, не грубее 1 мм)
         g = min(g, max(min(rp) / 5.0, 0.3))
         cap = max(cap, 2.5e7)
@@ -305,6 +319,16 @@ def build_solid(width: float, height: float, thickness: float, paths: list, g: f
         loops = [simplify_loop(q, tol) for q in iso_loops(edge, g)]
         loops = [q for q in loops if len(q) >= 3 and abs(loop_area(q)) > 0.05]
         levels.append(Level(float(z), loops, floor=not all(pf for _, _, pf in lv[z])))
+    if fp:                                                              # отверстие в верхней грани по следу скоса профиля (рельеф виден через него)
+        phi = np.full((ny + 2, nx + 2), 1e3, np.float32)
+        for poly, r in fp:
+            _stamp_polyline(phi, g, poly, r)
+        cum = phi if cum is None else np.minimum(cum, phi)
+        edge = cum.copy()
+        edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = g
+        loops = [simplify_loop(q, tol) for q in iso_loops(edge, g)]
+        loops = [q for q in loops if len(q) >= 3 and abs(loop_area(q)) > 0.05]
+        levels.append(Level(float(thickness - 0.02), loops, floor=False))
     sol = Solid(float(width), float(height), thickness, g, levels)
     try:
         from .relief import build_relief

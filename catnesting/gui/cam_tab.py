@@ -111,7 +111,41 @@ def profile_pixmap(profile, size: int = 56) -> QPixmap:
     return pm
 
 
-def kind_icon(kind: str, size: int = 40, profile=None) -> QIcon:
+def image_pixmap(b64: str, size: int):
+    """Картинка фрезы из base64 PNG → QPixmap size×size (по центру, с сохранением пропорций); None если нет/битая."""
+    if not b64:
+        return None
+    import base64
+    pm = QPixmap()
+    try:
+        ok = pm.loadFromData(base64.b64decode(b64))
+    except Exception:  # noqa: BLE001
+        return None
+    if not ok or pm.isNull():
+        return None
+    return pm.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+
+def encode_image(path: str, side: int = 256) -> str:
+    """Файл картинки → base64 PNG, уменьшенный до side px по длинной стороне."""
+    import base64
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+    pm = QPixmap(path)
+    if pm.isNull():
+        raise ValueError("Не удалось открыть картинку.")
+    if max(pm.width(), pm.height()) > side:
+        pm = pm.scaled(side, side, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    ba = QByteArray()
+    buf = QBuffer(ba)
+    buf.open(QIODevice.WriteOnly)
+    pm.save(buf, "PNG")
+    return base64.b64encode(bytes(ba)).decode("ascii")
+
+
+def kind_icon(kind: str, size: int = 40, profile=None, image: str = "") -> QIcon:
+    pm = image_pixmap(image, size)
+    if pm is not None:
+        return QIcon(pm)
     if kind == "custom" and profile:
         return QIcon(profile_pixmap(profile, size))
     return QIcon(kind_pixmap(kind, size))
@@ -268,7 +302,20 @@ class ToolDialog(QDialog):
         f.addRow("Название", self.name)
         f.addRow("Тип фрез", self.group)
         f.addRow("Конструкция", self.kind)
-        f.addRow("", self.pic)
+        self._image = str(getattr(t, "image", "") or "")
+        self.btn_img = QPushButton("Картинка фрезы…")
+        self.btn_img.setToolTip("Фото или рисунок фрезы (png/jpg): показывается в окне фрезы и в списке фрез.")
+        self.btn_img.clicked.connect(self._pick_image)
+        self.btn_img_clear = QPushButton("Убрать")
+        self.btn_img_clear.clicked.connect(self._clear_image)
+        rowp = QHBoxLayout()
+        rowp.addWidget(self.pic)
+        colp = QVBoxLayout()
+        colp.addWidget(self.btn_img)
+        colp.addWidget(self.btn_img_clear)
+        rowp.addLayout(colp)
+        rowp.addStretch(1)
+        f.addRow("", rowp)
         self.lb_ready = QLabel("Этот тип пока не рабочий: параметры сохраняются, траектории по нему не строятся.")
         self.lb_ready.setWordWrap(True)
         f.addRow(self.lb_ready)
@@ -354,9 +401,33 @@ class ToolDialog(QDialog):
         H = max(h for _r, h in self._profile)
         self.lb_prof.setText(f"Точек: {len(self._profile)} · Ø{2 * R:g} мм · высота профиля {H:g} мм")
 
+    def _show_pic(self):
+        k = self.kind.currentData()
+        pm = image_pixmap(self._image, 64)
+        if pm is None:
+            pm = profile_pixmap(self._profile, 64) if (k == "custom" and len(self._profile) >= 2) else kind_pixmap(k, 64)
+        self.pic.setPixmap(pm)
+        self.btn_img_clear.setEnabled(bool(self._image))
+
+    def _pick_image(self):
+        from PySide6.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getOpenFileName(self, "Картинка фрезы", "", "Картинки (*.png *.jpg *.jpeg *.bmp *.webp);;Все файлы (*)")
+        if not path:
+            return
+        try:
+            self._image = encode_image(path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Фреза", str(exc))
+            return
+        self._show_pic()
+
+    def _clear_image(self):
+        self._image = ""
+        self._show_pic()
+
     def _kind_changed(self, *_):
         k = self.kind.currentData()
-        self.pic.setPixmap(profile_pixmap(self._profile, 64) if (k == "custom" and len(self._profile) >= 2) else kind_pixmap(k, 64))
+        self._show_pic()
         self.lb_ready.setVisible(k not in READY_KINDS)
         prof = k in PROFILE_KINDS
         self._row_vis(self.cutlen, not prof)
@@ -400,6 +471,7 @@ class ToolDialog(QDialog):
         if t.is_profile:
             t.cut_length = max(t.cut_len_calc, t.cut_length)
         t.machine = self.machine.currentData() or ""
+        t.image = self._image
         return t
 
 
@@ -1080,7 +1152,7 @@ class MachinePage(QWidget):
                 self.lst_tools.addItem(t.title + f"\n{KINDS[t.kind]} · {t.feed / 1000:g} м/мин")
                 it = self.lst_tools.item(self.lst_tools.count() - 1)
                 it.setData(Qt.UserRole, self.tools.index(t))
-                it.setIcon(kind_icon(t.kind, 36, t.profile))
+                it.setIcon(kind_icon(t.kind, 36, t.profile, getattr(t, "image", "")))
         if g == "Фасонные":                                       # своя фасонная фреза рисуется во вкладке «Эскиз» — позже
             it = QListWidgetItem("＋ Создать фасонную фрезу… (редактор профиля)")
             it.setData(Qt.UserRole, -2)

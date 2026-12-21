@@ -11,7 +11,7 @@ import os
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QSettings, QSize, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPainterPath, QPen, QShortcut, QTransform
+from PySide6.QtGui import QBrush, QColor, QCursor, QKeySequence, QPainter, QPainterPath, QPen, QPolygonF, QShortcut, QTransform
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QDockWidget, QFrame, QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene,
                                QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -143,6 +143,8 @@ class SketchView(QGraphicsView):
         self.clip: list = []           # буфер обмена эскиза (копии объектов)
         self.guides: list = []         # вспомогательные линии (только для работы, в DXF/ЧПУ не идут): ("h", y) | ("v", x) | ("l", p0, p1)
         self.guide_sel = -1
+        self.mirror_x = None           # не None — рисовать зеркальный «призрак» эскиза относительно X=mirror_x (редактор профиля фрезы)
+        self.images: list = []         # растровые подложки (gui/sketch_image.py): для рисования/обводки, в DXF/ЧПУ не идут
         self.guide_preview = None      # тянется из линейки: ("h"|"v", значение)
         self._gdrag = None             # индекс перетаскиваемой вспомогательной линии
         self.bool_op = None            # режим «объект с объектом»: union | diff | inter
@@ -393,6 +395,18 @@ class SketchView(QGraphicsView):
 
     def drawForeground(self, p, rect):
         super().drawForeground(p, rect)
+        if self.mirror_x is not None and not self.mode3d:
+            gp = QPen(QColor(255, 170, 60), 0, Qt.DashLine)
+            gp.setCosmetic(True)
+            p.setPen(gp)
+            p.setBrush(Qt.NoBrush)
+            ax2 = 2.0 * self.mirror_x
+            for e in self.sk.entities:
+                if e.hidden:
+                    continue
+                o = e.outline(0.01)
+                if len(o) >= 2:
+                    p.drawPolyline(QPolygonF([QPointF(ax2 - float(a), float(b)) for a, b in o]))
         if self.mode3d or (not self.guides and self.guide_preview is None):
             return
         cx, cy = rect.center().x(), rect.center().y()
@@ -502,6 +516,8 @@ class SketchView(QGraphicsView):
 
     def drawBackground(self, p, rect):
         super().drawBackground(p, rect)
+        for L in self.images:
+            L.paint(p)
         W, H = self.gw / 2.0, self.gh / 2.0
         border = QPen(QColor(*canvas_colors()["border"]), 0)
         border.setCosmetic(True)
@@ -1621,7 +1637,8 @@ class SketchTab(QWidget):
                               ("fit", self._fit, "Показать всё"), ("grid", self._grid_dialog, "Сетка: размер поля, шаг, длина осей"),
                               ("open", self._open, "Открыть чертёж DXF в эскиз…"), ("save", self._save, "Сохранить эскиз в DXF…"),
                               ("export", self._export, "Экспорт выбранных объектов в DXF или SVG… [Ctrl+E]"),
-                              ("import", self._import, "Импорт DXF или SVG: добавить к эскизу… [Ctrl+I]")):
+                              ("import", self._import, "Импорт DXF или SVG: добавить к эскизу… [Ctrl+I]"),
+                              ("image", self._image_menu, "Картинка-подложка: загрузить растр (png/jpg), положить на холст в мм,\nобвести контур или нарисовать по ней; можно обрезать по контуру или рамке.")):
             top.addWidget(ibtn(name, fn, tip))
             if name == "fit":
                 top.addWidget(self.btn3d)
@@ -2161,6 +2178,48 @@ class SketchTab(QWidget):
         self.view.set_sel(ids)
         self.view.rebuild()
         self.lb_status.setText(f"Импортировано объектов: {len(ids)} из {os.path.basename(p)}")
+
+    def _image_menu(self):
+        from PySide6.QtWidgets import QMenu
+        m = QMenu(self)
+        m.addAction("Добавить картинку…", self._image_add)
+        for i, L in enumerate(self.view.images):
+            m.addAction(f"Настроить: {os.path.basename(L.path)}…", lambda _=False, k=i: self._image_edit(k))
+        m.exec(QCursor.pos())
+
+    def _image_add(self):
+        from PySide6.QtGui import QPixmap
+        from PySide6.QtWidgets import QInputDialog
+        from .sketch_image import ImageLayer
+        p, _ = QFileDialog.getOpenFileName(self, "Картинка-подложка", "", "Картинки (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff);;Все файлы (*)")
+        if not p:
+            return
+        pm = QPixmap(p)
+        if pm.isNull():
+            QMessageBox.warning(self, "Картинка", "Не удалось открыть картинку.")
+            return
+        b = self.sk.bounds()
+        w0 = max(b[2] - b[0], 50.0) if b else 200.0
+        w, ok = QInputDialog.getDouble(self, "Картинка-подложка", "Ширина картинки на холсте, мм:", round(w0, 1), 1, 100000, 1)
+        if not ok:
+            return
+        c = self.view.mapToScene(self.view.viewport().rect().center())
+        L = ImageLayer(p, pm, c.x() - w / 2, c.y() - w * pm.height() / max(1, pm.width()) / 2, w)
+        self.view.images.append(L)
+        self.view.viewport().update()
+        self.lb_status.setText(f"Картинка добавлена: {os.path.basename(p)}. Настройки — кнопка «Картинка» → «Настроить…».")
+
+    def _image_edit(self, k: int):
+        from .sketch_image import ImageDialog
+        L = self.view.images[k]
+        outs = [self.sk.get(i).outline(0.05) for i in self.view.sel if self.sk.get(i) is not None and self.sk.get(i).is_closed()]
+        d = ImageDialog(L, [[tuple(q) for q in o] for o in outs], self)
+        if d.exec():
+            if d.deleted:
+                self.view.images.pop(k)
+            else:
+                d.apply()
+            self.view.viewport().update()
 
     def _save(self):
         p, _ = QFileDialog.getSaveFileName(self, "Сохранить эскиз", (self.sk.name or "эскиз") + ".dxf", "DXF (*.dxf)")

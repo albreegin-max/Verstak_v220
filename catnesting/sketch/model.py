@@ -765,9 +765,15 @@ class Sketch:
         self.entities = keep
         return joined, closed, bad, out_ids
 
-    def join_open(self, tol: float = 0.05) -> int:
-        """Склеить цепочки отрезков/дуг/полилиний с совпадающими концами (по слою) в замкнутые полилинии."""
-        chains = _chains([e for e in self.entities if e.kind in ("line", "poly", "arc") and not e.is_closed()], tol)
+    def join_open(self, tol: float = 0.05, ids=None) -> int:
+        """Склеить цепочки отрезков/дуг/полилиний с совпадающими концами (по слою) в полилинии (замкнутые, если концы сошлись).
+        ids — только среди этих объектов. Прямые «кривые» без ручек считаются полилиниями. Новые id — в self.joined_ids."""
+        self.joined_ids = set()
+        for e in self.entities:
+            if e.kind == "path" and not e.closed and (ids is None or e.id in ids) and e.bz and all(nd.a is None and nd.b is None for nd in e.bz):
+                e.kind, e.pts, e.bulges = "poly", [tuple(nd.p) for nd in e.bz], [0.0] * len(e.bz)
+        chains = _chains([e for e in self.entities if e.kind in ("line", "poly", "arc") and not e.is_closed()
+                          and (ids is None or e.id in ids)], tol)
         made = 0
         keep = [e for e in self.entities]
         for ch in chains:
@@ -783,6 +789,7 @@ class Sketch:
             ne = Entity("poly", ch[0].layer, pts, bulges, ok, id=self._next)
             self._next += 1
             keep.append(ne)
+            self.joined_ids.add(ne.id)
             made += 1
         self.entities = keep
         return made
