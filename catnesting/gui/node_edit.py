@@ -3,7 +3,7 @@
 Режим «Узлы» отдельный от обычного выбора. Узел — точка на кривой с ручками. Что делает мышь:
   • клик по узлу — выбрать (Shift — добавить/убрать), рамка по пустому месту — выбрать несколько узлов;
   • перетащить узел — он скользит СТРОГО по линии вектора, к которому привязан;
-      Ctrl — свободно, Shift — строго по оси X или Y, Alt — режим Corel (свободно + тянуть кривую за тело сегмента);
+      Ctrl — свободно, Shift — строго по оси X или Y, Alt — свободно; тело кривой при перетаскивании изгибается (как в Corel), с Alt — сегмент сдвигается целиком (у прямой наоборот);
   • клик по сегменту — выбрать вектор (оба его конца), перетащить — сдвинуть вектор отдельно от остального объекта;
   • перетащить ручку — менять изгиб кривой (у гладкого узла вторая ручка поворачивается следом);
   • двойной клик по сегменту — добавить узел, по узлу — острый ⇄ гладкий; Delete — удалить выбранные узлы;
@@ -258,7 +258,8 @@ class NodeEditor:
                     n = len(e.bz)
                     self.seg = si
                     self.sel = {si, (si + 1) % n}
-                    kind = "reshape" if alt else "segment"
+                    curve = bz.seg_ctrl(e.bz, e.closed, si)[4]
+                    kind = "reshape" if (curve != alt) else "segment"        # кривую тянем — она изгибается (как в Corel); Alt — сдвинуть сегмент целиком; у прямой — наоборот
                     self.drag = {"k": kind, "i": si, "t": t, "p0": np.array([x, y]), "orig": bz.clone(e.bz), "moved": False}
                     self.v.rebuild()
                     self._sync()
@@ -300,16 +301,16 @@ class NodeEditor:
         cur = np.array([sp.x(), sp.y()])
         k = d["k"]
         if e.kind != "path":                                   # окружность / дуга
-            e.set_node(d["i"] if k == "node" else 0, self.v._snap(sp))
+            e.set_node(d["i"] if k == "node" else 0, self.v._snap(sp, False, True))
             self.v.rebuild()
             return True
         nodes = bz.clone(d["orig"])
         if k == "node":
             delta = cur - d["p0"]
             if free:
-                tgt = np.array(self.v._snap(sp)) - (np.array(nodes[d["i"]].p) - d["p0"]) * 0
+                tgt = np.array(self.v._snap(sp, False, True)) - (np.array(nodes[d["i"]].p) - d["p0"]) * 0
                 delta = tgt - np.array(nodes[d["i"]].p) + (d["p0"] - np.array(nodes[d["i"]].p)) * 0
-                delta = np.array(self.v._snap(sp)) - np.array(nodes[d["i"]].p)
+                delta = np.array(self.v._snap(sp, False, True)) - np.array(nodes[d["i"]].p)
             elif axis:
                 delta = np.array([delta[0], 0.0]) if abs(delta[0]) >= abs(delta[1]) else np.array([0.0, delta[1]])
             else:
@@ -322,7 +323,7 @@ class NodeEditor:
                 bz.move_node(nodes, j, delta)
         elif k == "handle":
             j, which = d["h"]
-            tgt = np.array(self.v._snap(sp))
+            tgt = np.array(self.v._snap(sp, False, True))
             if axis:
                 base = np.array(nodes[j].p)
                 dd = tgt - base
@@ -339,6 +340,27 @@ class NodeEditor:
         elif k == "reshape":
             bz.reshape_segment(nodes, e.closed, d["i"], d["t"], cur)
         e.bz = nodes
+        self.v.rebuild()
+        self._sync()
+        return True
+
+    def nudge(self, ux: int, uy: int, dist: float) -> bool:
+        """Сдвиг выбранных узлов стрелками на dist (поле «Шаг»)."""
+        e = self.ent()
+        if e is None or not self.sel or (ux == 0 and uy == 0):
+            return False
+        self.v.sk.snapshot()
+        delta = np.array([ux * dist, uy * dist], float)
+        if e.kind == "path":
+            nodes = bz.clone(e.bz)
+            for j in self.sel:
+                bz.move_node(nodes, j, delta)
+            e.bz = nodes
+        else:
+            pts = e.nodes()
+            for j in sorted(self.sel):
+                if 0 <= j < len(pts):
+                    e.set_node(j, (float(pts[j][0] + delta[0]), float(pts[j][1] + delta[1])))
         self.v.rebuild()
         self._sync()
         return True

@@ -375,7 +375,10 @@ class ProfileEditor(QDialog):
     def __init__(self, nodes, D, H, shank, total, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Профиль фрезы — редактор")
-        self.resize(1180, 760)
+        from PySide6.QtGui import QGuiApplication
+        scr = QGuiApplication.primaryScreen().availableGeometry()
+        self.resize(min(1500, int(scr.width() * 0.92)), min(860, int(scr.height() * 0.88)))   # не вылезать за экран
+        self.setMaximumSize(scr.width(), scr.height())
         self.nodes = [list(map(float, n)) + [0.0] * (3 - len(n)) for n in nodes] or pe.default_nodes(D, H)
         self.D, self.H, self.grid, self.snap = D, H, 0.5, True
         self._sync = False
@@ -426,6 +429,7 @@ class ProfileEditor(QDialog):
                        "импорт DXF и картинка-подложка (кнопка с картинкой) — как в эскизе.")
         hint0.setWordWrap(True)
         pl.addWidget(hint0)
+        self.sk_tab.setMinimumSize(300, 200)
         pl.addWidget(self.sk_tab, 1)
         self.tabs.addTab(pg, "Рисование (как в эскизе)")
         pt = QWidget()

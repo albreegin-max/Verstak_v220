@@ -218,9 +218,10 @@ def _d(lo, hi, val, dec=1, suffix=" мм", step=1.0):
 class ToolDialog(QDialog):
     """Создание / правка фрезы: все параметры из ТЗ. Подачи — в м/мин."""
 
-    def __init__(self, tool: Tool, groups: list[str], machines: list[str], parent=None):
+    def __init__(self, tool: Tool, groups: list[str], machines: list[str], parent=None, v_only: bool = False):
         super().__init__(parent)
-        self.setWindowTitle("Фреза")
+        self.v_only = v_only
+        self.setWindowTitle("V-образная фреза" if v_only else "Фреза")
         self.setMinimumWidth(440)
         t = tool
         lay = QVBoxLayout(self)
@@ -272,6 +273,8 @@ class ToolDialog(QDialog):
         self.ramp_len.setToolTip("Длина участка контура, вдоль которого фреза входит зигзагом (вперёд-назад).")
         self.angle_v = _d(1, 179, t.angle, 1, " °")
         self.angle_v.setToolTip("Полный угол при вершине V-образной фрезы (90° — классическая фаска 45° с каждой стороны).")
+        self.tip_w = _d(0, 200, getattr(t, "tip_w", 0.0), 2, " мм", 0.1)
+        self.tip_w.setToolTip("Ширина плоского кончика V-фрезы (0 — острый). Влияет на ширину дна и на предельную глубину гравировки.")
         self.arc_r = _d(0.1, 100, t.arc_r, 2)
         self.inner_d = _d(0.1, 100, t.inner_d, 2)
         self.inner_d.setToolTip("Диаметр направляющей части у кончика фасонной фрезы.")
@@ -286,11 +289,19 @@ class ToolDialog(QDialog):
         self.btn_draw.setToolTip("Редактор сечения режущей части: точки на сетке, дуги, предпросмотр силуэта, результата реза и объёма.")
         self.btn_draw.clicked.connect(self._draw_profile)
         self.lb_prof = QLabel()
+        self.edge_ref = QComboBox()
+        self.edge_ref.addItem("авто (V — по поверхности, остальные — от макс. диаметра)", "")
+        self.edge_ref.addItem("от края реза на поверхности (зависит от глубины)", "surface")
+        self.edge_ref.addItem("от наибольшего диаметра фрезы", "max")
+        self.edge_ref.setCurrentIndex(max(0, self.edge_ref.findData(getattr(t, "edge_ref", ""))))
+        self.edge_ref.setToolTip("От чего считается отступ (припуск) от вектора.\nПо поверхности: припуск 60 мм = ровно 60 мм от вектора до края реза на поверхности при любой глубине "
+                                 "(глубже — ось дальше от вектора). Нужно для V-образных, в т.ч. V-профиля из DXF.\nОт наибольшего диаметра: ось = D/2 + смещение + припуск.")
+        self.edge_ref.currentIndexChanged.connect(self._calc_labels)
         self.rel_inner = QCheckBox("считать от внутреннего диаметра")
         self.rel_inner.setChecked(bool(t.rel_inner))
         self.lb_fin = QLabel()
         self.lb_calc = QLabel()
-        for w in (self.dia, self.angle_v, self.arc_r, self.inner_d, self.rel):
+        for w in (self.dia, self.angle_v, self.tip_w, self.cutlen, self.arc_r, self.inner_d, self.rel):
             w.valueChanged.connect(self._calc_labels)
         self.rel_inner.toggled.connect(self._calc_labels)
         self.cw = QComboBox()
@@ -324,10 +335,12 @@ class ToolDialog(QDialog):
         f.addRow("Диаметр", self.dia)
         f.addRow("Рабочая длина", self.cutlen)
         f.addRow("Угол при вершине (A)", self.angle_v)
+        f.addRow("Ширина плоского кончика", self.tip_w)
         f.addRow("Радиус дуги (R)", self.arc_r)
         f.addRow("Внутренний диаметр (d)", self.inner_d)
         f.addRow("Относительное смещение", self.rel)
         f.addRow("", self.rel_inner)
+        f.addRow("Отсчёт отступа", self.edge_ref)
         f.addRow("Финишное смещение оси", self.lb_fin)
         f.addRow("Высота профиля", self.lb_calc)
         f.addRow("Глубина за проход", self.stepz)
@@ -367,12 +380,15 @@ class ToolDialog(QDialog):
 
     def _calc_labels(self, *_):
         t = self._build_geom()
-        self.lb_fin.setText(f"{t.axis_r:g} мм  (ось от кромки при нулевом припуске)")
+        if t.is_profile and t.edge_mode == "surface":
+            self.lb_fin.setText("зависит от глубины: радиус реза на поверхности + смещение (отступ — от края реза)")
+        else:
+            self.lb_fin.setText(f"{t.axis_r:g} мм  (ось от кромки при нулевом припуске)")
         self.lb_calc.setText(f"{t.cut_len_calc:g} мм")
 
     def _build_geom(self) -> Tool:
         return Tool(kind=self.kind.currentData(), diameter=self.dia.value(), angle=self.angle_v.value(), arc_r=self.arc_r.value(),
-                    inner_d=self.inner_d.value(), rel_offset=self.rel.value(), rel_inner=self.rel_inner.isChecked(), cut_length=self.cutlen.value(),
+                    inner_d=self.inner_d.value(), rel_offset=self.rel.value(), tip_w=self.tip_w.value(), edge_ref=self.edge_ref.currentData() or "", rel_inner=self.rel_inner.isChecked(), cut_length=self.cutlen.value(),
                     profile=self._profile)
 
     def _draw_profile(self):
@@ -430,7 +446,11 @@ class ToolDialog(QDialog):
         self._show_pic()
         self.lb_ready.setVisible(k not in READY_KINDS)
         prof = k in PROFILE_KINDS
-        self._row_vis(self.cutlen, not prof)
+        self._row_vis(self.cutlen, (not prof) or k == "v_bit")
+        self._row_vis(self.tip_w, k == "v_bit")
+        lab = self.layout().itemAt(0).layout().labelForField(self.cutlen)
+        if lab is not None:
+            lab.setText("Высота режущей части" if k == "v_bit" else "Рабочая длина")
         self._row_vis(self.btn_draw, k == "custom")
         self._row_vis(self.lb_prof, k == "custom")
         self.dia.setEnabled(k != "custom" or len(self._profile) < 2)
@@ -441,10 +461,14 @@ class ToolDialog(QDialog):
         self._row_vis(self.inner_d, k == "roundover")
         self._row_vis(self.rel, prof)
         self._row_vis(self.rel_inner, k == "roundover")
+        self._row_vis(self.edge_ref, prof)
         self._row_vis(self.lb_fin, prof)
         self._row_vis(self.lb_calc, prof)
         if prof and self.group.currentText().strip() in ("", "Концевые"):
             self.group.setCurrentText("Фасонные")
+        if getattr(self, "v_only", False):                        # окно V-фрезы: лишнее скрыто
+            for w in (self.kind, self.arc_r, self.inner_d, self.rel, self.rel_inner, self.edge_ref, self.lb_fin, self.btn_draw, self.lb_prof):
+                self._row_vis(w, False)
         self._calc_labels()
 
     def result_tool(self) -> Tool:
@@ -465,6 +489,10 @@ class ToolDialog(QDialog):
                  clockwise=self.cw.currentIndex() == 1, materials=[g for g, c in self.mats.items() if c.isChecked()])
         t.angle, t.arc_r, t.inner_d = self.angle_v.value(), self.arc_r.value(), self.inner_d.value()
         t.rel_offset, t.rel_inner = self.rel.value(), self.rel_inner.isChecked()
+        t.edge_ref = self.edge_ref.currentData() or ""
+        t.tip_w = self.tip_w.value() if t.kind == "v_bit" else 0.0
+        if self.v_only:                                                   # V: отступ всегда от края реза на поверхности, без смещений
+            t.kind, t.edge_ref, t.rel_offset, t.profile, t.profile_src = "v_bit", "", 0.0, [], []
         t.profile = [list(q) for q in self._profile] if t.kind == "custom" else []
         t.profile_src = [list(q) for q in self._src] if t.kind == "custom" else []
         t.shank_d, t.total_len = (self._shank, self._total) if t.kind == "custom" else (0.0, 0.0)
@@ -691,7 +719,7 @@ class MakeDialog(QDialog):
         col = QVBoxLayout()
         self.bg = QButtonGroup(self)
         self.rb = {}
-        for k, t in (("cut", "Вдоль вектора"), ("pocket", "Выборка"), ("drill", "Сверление")):
+        for k, t in (("cut", "Вдоль вектора"), ("pocket", "Выборка"), ("drill", "Сверление"), ("engrave", "Гравировка (V-фреза)")):
             r = QRadioButton(t)
             r.toggled.connect(self._op_changed)
             r.installEventFilter(self)
@@ -1043,7 +1071,7 @@ class MachinePage(QWidget):
         self.lst_tools.itemClicked.connect(lambda it: it.data(Qt.UserRole) == -2 and QTimer.singleShot(0, self._new_custom_tool))
         s.form.addRow(self.lst_tools)
         row = QHBoxLayout()
-        for text, fn in (("Создать", self._new_tool), ("Изменить", self._edit_tool), ("Удалить", self._del_tool),
+        for text, fn in (("Создать", self._new_tool), ("V-фреза…", self._new_v_tool), ("Изменить", self._edit_tool), ("Удалить", self._del_tool),
                          ("Из ArtCAM…", self._import_tdb)):
             b = QPushButton(text)
             b.clicked.connect(fn)
@@ -1191,6 +1219,28 @@ class MachinePage(QWidget):
             save_tools(self.tools)
             self.refresh()
 
+    def _new_v_tool(self):
+        t = Tool(name="V90 Ø32", group="Фасонные", kind="v_bit", diameter=32.0, angle=90.0, cut_length=16.0, machine=self.cb_machine.currentText())
+        d = ToolDialog(t, self._groups(), self._machines(), self, v_only=True)
+        if d.exec() == QDialog.Accepted:
+            self.tools.append(d.result_tool())
+            save_tools(self.tools)
+            self.refresh()
+
+    def _v_view(self, t: Tool):
+        """Если фреза — V (штатная или клин из DXF), вернуть её как V-образную для окна V; иначе None."""
+        if t.kind == "v_bit":
+            return t
+        if t.kind == "custom" and len(t.profile) >= 2:
+            from ..cam.profile_dxf import v_params_from_profile
+            r = v_params_from_profile(t.profile)
+            if r is not None:
+                import dataclasses
+                D, ang, tip, H = r
+                return dataclasses.replace(t, kind="v_bit", diameter=D, angle=ang, tip_w=tip, cut_length=H, profile=[], profile_src=[],
+                                           rel_offset=0.0, edge_ref="")
+        return None
+
     def _new_custom_tool(self):
         t = Tool(name="Свой профиль", group="Фасонные", kind="custom", machine=self.cb_machine.currentText())
         d = ToolDialog(t, self._groups(), self._machines(), self)
@@ -1203,7 +1253,8 @@ class MachinePage(QWidget):
         i = self._selected()
         if i < 0:
             return
-        d = ToolDialog(self.tools[i], self._groups(), self._machines(), self)
+        vt = self._v_view(self.tools[i])
+        d = ToolDialog(vt, self._groups(), self._machines(), self, v_only=True) if vt is not None else ToolDialog(self.tools[i], self._groups(), self._machines(), self)
         if d.exec() == QDialog.Accepted:
             self.tools[i] = d.result_tool()
             save_tools(self.tools)
@@ -1625,7 +1676,7 @@ class MachinePage(QWidget):
         self.lb_sel.setText(f"Выбрано контуров: {len(ids)} (внешних {n_out}, прочих {len(ids) - n_out}). "
                             "Выберите фрезу в списке и нажмите «Создать траектории».")
 
-    OPNAME = {"cut": "Рез", "pocket": "Выборка", "drill": "Сверление"}
+    OPNAME = {"cut": "Рез", "pocket": "Выборка", "drill": "Сверление", "engrave": "Гравировка"}
 
     @classmethod
     def path_label(cls, k: int, p) -> str:

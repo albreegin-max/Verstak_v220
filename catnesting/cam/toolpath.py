@@ -342,11 +342,13 @@ def contour_moves(loops, cs: CamSettings) -> list[Move]:
     return mv
 
 
-def pocket_moves(rings: list, cs: CamSettings) -> list[Move]:
+def pocket_moves(rings: list, cs: CamSettings, lifts=()) -> list[Move]:
     """Выборка: кольца от края к центру на каждой глубине без подъёма фрезы между кольцами (переход — подачей на глубине).
     Между уровнями по Z фреза лишь чуть поднимается и возвращается к началу первого кольца (уже очищенная зона)."""
     mv: list[Move] = []
-    rings = [np.asarray(q, float) for q in rings if q is not None and len(q) >= 3]
+    keep = [i for i, q in enumerate(rings) if q is not None and len(q) >= 3]
+    lifts = {keep.index(i) for i in lifts if i in keep}
+    rings = [np.asarray(rings[i], float) for i in keep]
     if not rings:
         return mv
     zs = passes(cs.thickness + cs.overcut, cs.max_step, 0.0, cs.first_pass)
@@ -373,8 +375,13 @@ def pocket_moves(rings: list, cs: CamSettings) -> list[Move]:
         else:
             mv.append(Move("feed", z=z, f=cs.plunge_feed))
             mv += _cut_loop(q0, cs, z)
-        for q in rings[1:]:
-            mv.append(Move("feed", x=float(q[0][0]), y=float(q[0][1]), f=cs.feed))
+        for ri, q in enumerate(rings[1:], 1):
+            if ri in lifts:                                  # другая ветка области: поднять, перейти, опуститься (не режем стенку)
+                mv.append(Move("rapid", z=min(cs.clearance, z + 1.5)))
+                mv.append(Move("rapid", x=float(q[0][0]), y=float(q[0][1])))
+                mv.append(Move("feed", z=z, f=cs.plunge_feed))
+            else:
+                mv.append(Move("feed", x=float(q[0][0]), y=float(q[0][1]), f=cs.feed))
             mv += _cut_loop(q, cs, z)
         z_prev = z
     mv.append(Move("rapid", z=cs.home_z))

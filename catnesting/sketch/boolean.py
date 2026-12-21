@@ -193,3 +193,25 @@ def combine(op: str, A: list, B: list) -> list:
 
 def region_area(loops) -> float:
     return sum(signed_area(lp) for lp in loops)
+
+
+def _region_area(loops) -> float:
+    tot = 0.0
+    for lp in loops:
+        x, y = np.asarray(lp, float).T
+        tot += 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+    return tot
+
+
+def union_hollow(A: list, B: list) -> list:
+    """Объединение, но если один объект целиком лежит внутри другого — получается один объект с пустотой (как «Объединить» Ctrl+L в CorelDRAW):
+    внешний контур + вложенный как дыра. В остальных случаях — обычная сумма областей."""
+    aa, ab = abs(_region_area(A)), abs(_region_area(B))
+    ai = abs(_region_area(combine("inter", A, B)))
+    tol = 1e-6 * max(aa, ab, 1.0)
+    if ai > tol:
+        if abs(ai - ab) <= tol and aa > ab + tol:           # B внутри A
+            return [np.asarray(x, float) for x in A] + [np.asarray(x, float)[::-1].copy() for x in B]
+        if abs(ai - aa) <= tol and ab > aa + tol:           # A внутри B
+            return [np.asarray(x, float) for x in B] + [np.asarray(x, float)[::-1].copy() for x in A]
+    return combine("union", A, B)

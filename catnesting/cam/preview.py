@@ -31,7 +31,7 @@ def circle(cx: float, cy: float, r: float, n: int = 56) -> np.ndarray:
 def scene(op: str, side: str = "out") -> dict:
     """Описание картинки: область обработки (rect/circle), что считать материалом, путь оси фрезы и радиус фрезы (px)."""
     a, b, r = 62.0, 38.0, 9.0
-    if op == "pocket":
+    if op in ("pocket", "engrave"):
         rings = []
         k = 0
         step = r * 1.5
@@ -40,7 +40,9 @@ def scene(op: str, side: str = "out") -> dict:
             k += 1
         path = np.vstack(rings)
         return {"rect": (CX, CY, a, b), "circle": None, "kept_inside": False, "path": path, "r": r, "closed": False,
-                "rings": rings, "title": "Выборка", "text": "Фреза снимает материал по всей площади контура, идя кольцами от края к центру."}
+                "rings": rings, "title": "Выборка" if op == "pocket" else "Гравировка V-фрезой",
+                "text": "Фреза снимает материал по всей площади контура, идя кольцами от края к центру." if op == "pocket" else
+                "V-фреза идёт кольцами от границы к середине, углубляясь по ширине области: острые углы, глубина — не больше заданной и возможной для фрезы."}
     if op == "drill":
         R = 27.0
         return {"rect": None, "circle": (CX, CY, R), "kept_inside": False, "path": circle(CX, CY, R - r), "r": r, "closed": True,

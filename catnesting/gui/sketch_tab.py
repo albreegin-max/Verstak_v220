@@ -33,7 +33,7 @@ from ..sketch.model import (Entity, Sketch, arc_three_points, layer_color, layer
 
 TOOLS = [("select", "Выбор", "V", "Выбор: клик по линии или внутри контура — выделить, потянуть — переместить (привязка к узлам, Shift — по оси). Рамка: слева направо — целиком внутри. Shift — добавить/убрать, Alt+клик — объект под выбранным. ПКМ — меню."),
          ("node", "Узлы", "N", "Узлы (как «Форма» в Corel): клик по объекту — видны узлы и ручки. Узел скользит по своей линии; "
-                               "Ctrl — свободно; Shift — по оси; Alt — как в Corel (тянуть кривую за тело). Двойной клик — добавить узел."),
+                               "Ctrl — свободно; Shift — по оси; Alt — свободно. Тело кривой тянется с изгибом (как в Corel), Alt — сдвинуть сегмент целиком. Двойной клик — добавить узел."),
          ("line", "Линия", "L", "Линия: клики; цифра + Enter — длина в сторону курсора; «dx dy» — по осям. ПКМ/Esc — конец."),
          ("poly", "Полилиния", "P", "Полилиния: клики по вершинам; Enter или ПКМ — закончить; замкнуть — кликнуть в первую точку."),
          ("rect", "Прямоугольник", "R", "Прямоугольник: два угла; после первого можно ввести «ширина высота» и Enter."),
@@ -90,6 +90,26 @@ def _parse_nums(text: str, comma_sep: bool = True):
         return [float(v.replace(",", ".")) for v in t.split() if v]
     except ValueError:
         return None
+
+
+def _seg_mids(e) -> list:
+    """Середины (по длине) всех сегментов объекта."""
+    out = []
+    for sg in e.segments():
+        f = sg.flatten(0.05)
+        if len(f) < 2:
+            continue
+        seg = np.hypot(*np.diff(f, axis=0).T)
+        tot = float(seg.sum())
+        if tot < 1e-9:
+            continue
+        cum = np.concatenate([[0.0], np.cumsum(seg)])
+        h = tot / 2.0
+        k = min(max(int(np.searchsorted(cum, h)), 1), len(f) - 1)
+        t = (h - cum[k - 1]) / max(seg[k - 1], 1e-12)
+        m = f[k - 1] + (f[k] - f[k - 1]) * t
+        out.append((float(m[0]), float(m[1])))
+    return out
 
 
 class SketchView(QGraphicsView):
@@ -201,6 +221,11 @@ class SketchView(QGraphicsView):
         depth_px = self.thickness * s * math.cos(math.radians(self.pitch)) if self.mode3d else 0.0
         off = self._off_for_screen(depth_px) if depth_px > 0.5 else None
         zi = 0
+        gfirst: dict = {}                                                 # группы (внешний контур + дыры): заливка одним путём, дыры пустые
+        for e in self.sk.entities:
+            lay = self.sk.layers.get(e.layer)
+            if e.group and e.is_closed() and not e.hidden and (lay is None or lay.visible):
+                gfirst.setdefault(e.group, e.id)
         for e in self.sk.entities:
             lay = self.sk.layers.get(e.layer)
             if e.hidden or (lay is not None and not lay.visible):
@@ -213,6 +238,18 @@ class SketchView(QGraphicsView):
                 path.lineTo(float(x), float(y))
             if e.is_closed():
                 path.closeSubpath()
+            nofill = bool(e.group and e.is_closed() and gfirst.get(e.group) != e.id)
+            if e.group and e.is_closed() and gfirst.get(e.group) == e.id:
+                path.setFillRule(Qt.OddEvenFill)
+                for e2 in self.sk.entities:
+                    if e2.group == e.group and e2.id != e.id and e2.is_closed() and not e2.hidden:
+                        o2 = e2.outline(max(0.02, 0.6 / s))
+                        if len(o2) >= 3:
+                            sub = QPainterPath(QPointF(float(o2[0][0]), float(o2[0][1])))
+                            for x, y in o2[1:]:
+                                sub.lineTo(float(x), float(y))
+                            sub.closeSubpath()
+                            path.addPath(sub)
             selected = e.id in self.sel
             col = QColor(255, 140, 0) if selected else QColor(e.color if e.color else layer_color(e.layer))
             if is_light() and not selected and col.lightness() > 120:          # на светлом поле светлые линии темнеем
@@ -242,10 +279,10 @@ class SketchView(QGraphicsView):
                 pen.setCosmetic(True)
                 pen.setWidthF(2.6 if selected else 1.4)
             it.setPen(pen)
-            if self.mode3d and e.is_closed() and kind == "panel":
+            if self.mode3d and e.is_closed() and kind == "panel" and not nofill:
                 it.setBrush(QBrush(QColor(col.red(), col.green(), col.blue(), 45)))
             br = self._fill_brush(e)
-            if br is not None and e.is_closed():
+            if br is not None and e.is_closed() and not nofill:
                 it.setBrush(br)
             it.setZValue(1 + zi * 1e-3 + (4 if selected and not e.fill else 0))
             zi += 1
@@ -375,8 +412,11 @@ class SketchView(QGraphicsView):
         return best
 
     def _guide_nodes(self) -> list:
-        """Пересечения вспомогательных линий между собой — точки привязки."""
+        """Пересечения вспомогательных линий между собой + середины отрезков-направляющих — точки привязки."""
         out = []
+        for g in self.guides:
+            if g[0] == "l":
+                out.append(((g[1][0] + g[2][0]) / 2.0, (g[1][1] + g[2][1]) / 2.0))
         for i in range(len(self.guides)):
             (p, u) = self._gline(self.guides[i])
             for j in range(i + 1, len(self.guides)):
@@ -923,10 +963,20 @@ class SketchView(QGraphicsView):
         """Подготовка переноса: исходные копии выбранных + неподвижные точки привязки (узлы и 9 точек рамки каждого объекта)."""
         orig = {e.id: copy.deepcopy(e) for e in self.sk.entities if e.id in self.sel}
         static = []
+        others = []
         for e in self._visible_ents():
             if e.id not in self.sel:
                 static += e.snap_points()
                 static += self._box9(e.bbox())
+                static += _seg_mids(e)                                    # середины линий
+                others.append(e)
+        static += self._guide_nodes()
+        if len(others) <= 30:                                             # пересечения чужих объектов между собой
+            outs = [e.outline(0.2) for e in others]
+            for i in range(len(outs)):
+                for j in range(i + 1, len(outs)):
+                    if len(outs[i]) > 1 and len(outs[j]) > 1:
+                        static += [tuple(q) for q in _intersections(outs[i], outs[j])]
         p0 = grab if grab is not None else (sp.x(), sp.y())
         self._mv = {"p0": p0, "orig": orig, "moved": False, "static": static, "px0": self.mapFromScene(sp), "p00": (sp.x(), sp.y())}
 
@@ -1037,6 +1087,7 @@ class SketchView(QGraphicsView):
         for e in mv["orig"].values():
             moving += e.snap_points()
             moving += self._box9(e.bbox())
+            moving += _seg_mids(e)
         bs = [e.bbox() for e in mv["orig"].values()]
         if len(bs) > 1:                                                   # общая рамка выделения: её углы/середины/центр тоже липнут
             moving += self._box9((min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs)))
@@ -1337,7 +1388,7 @@ class SketchView(QGraphicsView):
         elif k in (Qt.Key_Return, Qt.Key_Enter):
             if self.tool == "poly":
                 self.finish_poly(False)
-        elif k in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down) and self.sel and self.tool != "node":
+        elif k in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down) and self.sel:
             m = ev.modifiers()
             f = 10.0 if m & Qt.ShiftModifier else (0.1 if m & Qt.ControlModifier else 1.0)
             self.nudge.emit({Qt.Key_Left: -1, Qt.Key_Right: 1}.get(k, 0), {Qt.Key_Up: 1, Qt.Key_Down: -1}.get(k, 0), f)
@@ -1854,7 +1905,14 @@ class SketchTab(QWidget):
         sw.setLayout(side)
         sw.setMinimumWidth(240)
         self.dk_props = dock("Свойства", "dk_props", self.props, Qt.TopDockWidgetArea)
-        self.dk_tools = dock("Инструменты", "dk_tools", lw, Qt.LeftDockWidgetArea)
+        from PySide6.QtWidgets import QScrollArea
+        tsc = QScrollArea()                                  # на низких окнах (редактор фрезы) панель инструментов прокручивается
+        tsc.setWidgetResizable(True)
+        tsc.setFrameShape(QFrame.NoFrame)
+        tsc.setWidget(lw)
+        tsc.setMinimumWidth(lw.sizeHint().width() + 22)
+        tsc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.dk_tools = dock("Инструменты", "dk_tools", tsc, Qt.LeftDockWidgetArea)
         self.dk_side = dock("Слои и объекты", "dk_side", sw, Qt.RightDockWidgetArea)
         self.dk_bot = dock("Ввод и статус", "dk_bot", bot, Qt.BottomDockWidgetArea)
         self.corners = CornersPanel(self)
@@ -1868,7 +1926,7 @@ class SketchTab(QWidget):
         self._fill_materials()
         self.cb_mat.activated.connect(self._material_changed)
         self.view.changed.connect(self._refresh_ui)
-        self.view.nudge.connect(self.props.nudge)
+        self.view.nudge.connect(self._nudge)
         self.view.close_requested.connect(self._close_sel)
         self.view.combine_requested.connect(self._combine)
         self.view.ungroup_requested.connect(self._ungroup)
@@ -2178,6 +2236,13 @@ class SketchTab(QWidget):
         self.view.set_sel(ids)
         self.view.rebuild()
         self.lb_status.setText(f"Импортировано объектов: {len(ids)} из {os.path.basename(p)}")
+
+    def _nudge(self, ux: int, uy: int, f: float):
+        """Стрелки: в режиме «Узлы» двигают выбранные узлы на «Шаг», иначе — выбранные объекты."""
+        v = self.view
+        if v.tool == "node" and v.ne.sel and v.ne.nudge(ux, uy, self.props.step.value() * f):
+            return
+        self.props.nudge(ux, uy, f)
 
     def _image_menu(self):
         from PySide6.QtWidgets import QMenu

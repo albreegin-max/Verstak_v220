@@ -44,6 +44,8 @@ class Tool:
     shank_d: float = 0.0                    # диаметр хвостовика, мм (для рисунка/проверки; 0 — не задан)
     total_len: float = 0.0                  # общая длина фрезы, мм
     profile: list = field(default_factory=list)   # свой профиль: [[ρ, h], ...] вдоль сечения режущей части (из DXF)
+    tip_w: float = 0.0                      # V-образная: ширина плоского кончика, мм
+    edge_ref: str = ""                      # отсчёт отступа от вектора: "surface" — от края реза на поверхности (зависит от глубины), "max" — от наибольшего диаметра; пусто — V: surface, прочие: max
     rel_inner: bool = False                 # смещение считать от внутреннего диаметра, а не от наружного
     image: str = ""                        # картинка фрезы (PNG, base64, до 256 px) — для списка и окна фрезы
     clockwise: bool = False                 # направление вращения/обхода: False — против часовой (встречное)
@@ -62,10 +64,38 @@ class Tool:
         return max(0.0, base + self.rel_offset)
 
     @property
+    def edge_mode(self) -> str:
+        return self.edge_ref or ("surface" if self.kind == "v_bit" else "max")
+
+    def _vt(self) -> float:
+        return math.tan(math.radians(min(max(self.angle, 1.0), 179.0)) / 2.0)
+
+    def v_rho_max(self) -> float:
+        """V-образная: наибольший радиус режущей части (с учётом высоты и плоского кончика)."""
+        return min(self.diameter / 2.0, self.tip_w / 2.0 + self.cut_len_calc * self._vt())
+
+    def axis_r_at(self, depth: float) -> float:
+        """Расстояние от оси до «края фрезы» при заданной глубине реза.
+        surface — край реза на поверхности материала (для V: depth·tg(α/2), не больше D/2): чем глубже, тем дальше ось от вектора,
+        отступ от вектора до края реза не зависит от глубины. max — от наибольшего диаметра (axis_r), как у остальных фасонных."""
+        if not self.is_profile or self.edge_mode != "surface":
+            return self.axis_r
+        R = self.diameter / 2.0
+        if self.kind == "v_bit":
+            w = min(self.tip_w / 2.0 + max(float(depth), 0.0) * self._vt(), self.v_rho_max())
+        else:
+            import numpy as np
+            rho = np.linspace(0.0, R, 1201)
+            ok = self.profile_h(rho) <= max(float(depth), 0.0) + 1e-9
+            w = float(rho[ok].max()) if ok.any() else 0.0
+        return max(0.0, w + self.rel_offset)
+
+    @property
     def cut_len_calc(self) -> float:
         """Рабочая высота профиля (V: от вершины до D; фасонная: R; шар: D/2)."""
         if self.kind == "v_bit":
-            return (self.diameter / 2.0) / math.tan(math.radians(min(max(self.angle, 1.0), 179.0)) / 2.0)
+            hg = max((self.diameter / 2.0 - self.tip_w / 2.0), 0.0) / self._vt()
+            return min(hg, self.cut_length) if self.cut_length > 0 else hg
         if self.kind == "roundover":
             return self.arc_r
         if self.kind == "ball":
@@ -80,7 +110,8 @@ class Tool:
         rho = np.asarray(rho, float)
         R = self.diameter / 2.0
         if self.kind == "v_bit":
-            h = rho / math.tan(math.radians(min(max(self.angle, 1.0), 179.0)) / 2.0)
+            h = np.maximum(rho - self.tip_w / 2.0, 0.0) / self._vt()
+            R = self.v_rho_max()
         elif self.kind == "ball":
             h = R - np.sqrt(np.maximum(R * R - rho * rho, 0.0))
         elif self.kind == "roundover":
@@ -129,9 +160,10 @@ class Tool:
                 out.append((R * (1 - math.cos(math.radians(90.0 * (k - 1) / n))), R * math.sin(th)))
             out = out[1:]
         elif self.kind == "v_bit":
-            t = math.tan(math.radians(min(max(self.angle, 1.0), 179.0)) / 2.0)
+            t = self._vt()
+            hc, r0 = self.cut_len_calc, self.tip_w / 2.0
             for k in range(1, n + 1):
-                out.append((R * (k - 1) / n / t, R * k / n))
+                out.append((hc * (k - 1) / n, r0 + hc * t * k / n))
             out = out[1:]
         else:                                                       # roundover: ρ = D/2 − r·cosθ, h = r·sinθ, не уже направляющей
             r = max(self.arc_r, 0.1)

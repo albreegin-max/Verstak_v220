@@ -234,3 +234,31 @@ def nodes_to_left_poly(nodes):
         th = 2.0 * math.asin(min(c / (2.0 * R), 1.0))
         bul[i - 1] = -math.copysign(math.tan(th / 4.0), r)            # зеркало по X меняет направление дуги
     return pts, bul
+
+
+def v_params_from_profile(profile, tol: float = 0.06):
+    """Профиль [[ρ, h], …] — это V-образная фреза? Возвращает (D, угол°, ширина кончика, высота) или None."""
+    pts = np.asarray(profile, float)
+    if len(pts) < 2:
+        return None
+    pts = pts[np.argsort(pts[:, 0], kind="stable")] if False else pts
+    rmax = float(pts[:, 0].max())
+    i_top = int(np.argmax(pts[:, 0] >= rmax - 1e-6))                 # первая точка с наибольшим ρ — конец клина (дальше — вертикаль хвостовика)
+    seg = pts[:i_top + 1]
+    if len(seg) < 2:
+        return None
+    flat = seg[seg[:, 1] <= 1e-6]
+    r0 = float(flat[:, 0].max()) if len(flat) else 0.0               # ширина плоского кончика (половина)
+    rise = seg[seg[:, 1] > 1e-6]
+    if len(rise) == 0:
+        return None
+    a = np.array([r0, 0.0])
+    b = seg[-1]
+    if b[1] < 0.05 or b[0] - r0 < 0.05:
+        return None
+    d = (b - a) / np.hypot(*(b - a))
+    for q in rise:                                                    # все точки клина лежат на одной прямой
+        if abs((q[0] - a[0]) * d[1] - (q[1] - a[1]) * d[0]) > tol:
+            return None
+    ang = 2.0 * math.degrees(math.atan2(b[0] - r0, b[1]))
+    return 2.0 * rmax, round(ang, 2), round(2.0 * r0, 3), float(b[1])

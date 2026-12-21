@@ -549,9 +549,17 @@ class PathView(QGraphicsView):
             f.setBold(True)
             t.setFont(f)
             t.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
-            t.setPos((pts[0][0] + end[0]) / 2, (pts[0][1] + end[1]) / 2)
-            t.setZValue(42)
+            t.setZValue(43)
+            mx, my = (pts[0][0] + end[0]) / 2, (pts[0][1] + end[1]) / 2
+            t.setPos(mx, my)
+            bg = self.sc.addRect(0, 0, 1, 1, QPen(Qt.NoPen), QBrush(QColor(24, 26, 32, 230)))     # тёмная плашка — читается на любом фоне
+            br = t.boundingRect()
+            bg.setRect(-3, -2, br.width() + 6, br.height() + 4)
+            bg.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+            bg.setPos(mx, my)
+            bg.setZValue(42)
             self.sc.addItem(t)
+            self._mitems.append(bg)
             self._mitems.append(t)
         for q in pts:
             d = self.sc.addEllipse(-4, -4, 8, 8, QPen(QColor(20, 22, 28), 1), QBrush(col))

@@ -66,6 +66,9 @@ def path_moves(p):
     cs = p.cam_settings(arcs=False)
     if p.op == "drill" and p.center_drill:
         return drill_moves(p, cs, p.loop.center)
+    if p.op == "engrave":
+        from .paths import engrave_moves
+        return engrave_moves(p, p.contours(None), cs)
     mv = []
     for q in p.contours(None):
         mv += contour_moves([(q, True)], cs)

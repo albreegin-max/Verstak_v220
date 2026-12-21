@@ -246,7 +246,7 @@ def sheet_signature(sheet) -> str:
     return "|".join(parts)
 
 
-OPS = {"cut": "Вдоль линии", "pocket": "Выборка (площадь)", "drill": "Сверление"}
+OPS = {"cut": "Вдоль линии", "pocket": "Выборка (площадь)", "drill": "Сверление", "engrave": "Гравировка (V-фреза)"}
 
 
 def _insert_start(q: np.ndarray, pt) -> np.ndarray:
@@ -318,7 +318,7 @@ class CamPath:
 
     @property
     def real_side(self) -> str:
-        if self.op in ("pocket", "drill"):
+        if self.op in ("pocket", "drill", "engrave"):
             return "in"
         if self.side != "auto":
             return self.side
@@ -355,7 +355,30 @@ class CamPath:
         pts = self.loop.pts
         return (len(pts), float(pts[0][0]), float(pts[0][1]), float(pts[:, 0].sum()), float(pts[:, 1].sum()), self.op, self.side, self.climb,
                 self.start, None if self.start_xy is None else (float(self.start_xy[0]), float(self.start_xy[1])), self.tool.diameter, self.tool.axis_r,
-                self.tool.step_over, self.allowance, self.depth_value > 0)
+                self.tool.step_over, self.allowance, self.depth_value > 0, round(self.depth, 4), self.tool.kind, self.tool.angle, self.tool.edge_mode, self.tool.rel_offset,
+                self.tool.tip_w, self.tool.cut_length)
+
+    def _engrave_rings(self) -> list:
+        """[(кольцо, глубина)] гравировки V-фрезой (кэшируется по тем же параметрам, что и контуры)."""
+        from .engrave import engrave_rings
+        key = self._ckey()
+        c = self.__dict__.get("_er")
+        if c is None or c[0] != key:
+            t = self.tool
+            zmax = min(t.cut_len_calc, self.depth_value if self.depth_value > 0 else 1e9, max(self.thickness - 0.1, 0.1))
+            rings = engrave_rings(self.loop.pts, t.tip_w / 2.0, t._vt(), zmax, max(0.1, min(t.step_over, 1.0)))
+            c = (key, rings)
+            self.__dict__["_er"] = c
+        return c[1]
+
+    def ring_lifts(self) -> set:
+        """Индексы колец выборки, перед которыми фрезу надо поднять (переход в другую ветку области)."""
+        self.contours(None)
+        return set(self.__dict__.get("_lifts", set())) if self.op in ("pocket", "drill") else set()
+
+    def ring_depths(self) -> list:
+        """Глубины колец гравировки в том же порядке, что и contours() (для остальных операций — пусто)."""
+        return [float(z) for _q, z in self._engrave_rings()] if self.op == "engrave" else []
 
     def contours(self, transform=None) -> list:
         """Список замкнутых траекторий оси фрезы (результат запоминается: пересчёт только при смене параметров)."""
@@ -372,16 +395,34 @@ class CamPath:
         """Список замкнутых траекторий оси фрезы. cut: одна; pocket: от края к центру; drill: кольцо или пусто (сверление по центру)."""
         pts = self.loop.pts
         s = self.real_side
-        r = max(0.0, self.tool.axis_r + (self.allowance if s != "on" else 0.0))
+        r = max(0.0, self.tool.axis_r_at(self.depth) + (self.allowance if s != "on" else 0.0))
         if self.op == "drill" and self.center_drill:
             return []
-        if self.op == "pocket" or (self.op == "drill" and self.depth_value > 0):      # глухое отверстие больше фрезы — выбирается целиком, без «пробки»
+        if self.op == "engrave":
+            outs = [q for q, _z in self._engrave_rings()]
+            if not outs:
+                return []
+        elif self.op == "pocket" or (self.op == "drill" and self.depth_value > 0):      # глухое отверстие больше фрезы — выбирается целиком, без «пробки»
             q = offset_loop(pts, -r)
             outs = []
+            lifts = set()
             step = max(self.tool.step_over, 0.1)
             while q is not None and len(outs) < 400:
                 outs.append(q)
                 q = offset_loop(q, -step)
+            base = outs[-1] if outs else pts
+            ar = abs(_area(base))
+            per = float(np.hypot(*(np.roll(base, -1, axis=0) - base).T).sum())
+            if ar / max(per, 1e-9) > 1.0 * step and len(outs) < 400:
+                # точное смещение схлопнулось из-за узкой детали (паз, перемычка), а область ещё большая — добираем растровыми кольцами
+                from .rasterofs import level_rings
+                lv = [step * (k + 1) for k in range(400)] if outs else [r + step * k for k in range(400)]
+                for ring, _k, lift in level_rings(base, lv):
+                    if lift or not outs:
+                        lifts.add(len(outs))
+                    outs.append(ring)
+                lifts.discard(0)
+            self.__dict__["_lifts"] = lifts
             if not outs:
                 return []
             for _ in range(6):                  # «остров» в центре, оставшийся между последним кольцом и серединой — добираем
@@ -443,6 +484,17 @@ class CamPath:
         return self.loop.pts[self.start % len(self.loop.pts)]
 
 
+def engrave_moves(p, cl, cs) -> list:
+    """Ходы гравировки: каждое кольцо — на своей глубине (от границы к середине)."""
+    from dataclasses import replace as _rep
+    mv = []
+    for q, z in zip(cl, p.ring_depths()):
+        if z < 0.02:
+            continue
+        mv += contour_moves([(q, True)], _rep(cs, thickness=float(z), overcut=0.0, last_pass=0.0, first_pass=0.0))
+    return mv
+
+
 def default_path(loop: Loop, tool: Tool, thickness: float, climb: bool = False, last_pass: float = -1.0,
                  op: str | None = None, side: str = "auto", depth: float = 0.0, allowance: float = 0.0, single_pass: bool = False) -> CamPath:
     """Траектория по умолчанию: сверловка → сверление, паз → выборка, остальное — рез вдоль линии. Глубина — из слоя, если она там задана."""
@@ -466,6 +518,8 @@ def single_pass_warnings(tool, depth: float) -> list[str]:
 def path_warnings(p: CamPath) -> list[str]:
     from .tools import tool_warnings
     w = tool_warnings(p.tool, p.tool.diameter, p.thickness)
+    if p.op == "engrave" and p.tool.kind != "v_bit":
+        w.append("Гравировка рассчитана на V-образную фрезу (создайте её кнопкой «V-фреза…»).")
     if p.single_pass:
         w += single_pass_warnings(p.tool, p.depth)
     if p.plunge == "helix":
@@ -608,8 +662,10 @@ def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, s
                 warns.append(f"«{p.name}»: пропущена — фреза не помещается в контур")
                 continue
             moves = []
-            if p.op == "pocket" or (p.op == "drill" and p.depth_value > 0):
-                moves = pocket_moves(cl, cs)            # кольца подряд, без подъёма фрезы между ними
+            if p.op == "engrave":
+                moves = engrave_moves(p, cl, cs)
+            elif p.op == "pocket" or (p.op == "drill" and p.depth_value > 0):
+                moves = pocket_moves(cl, cs, p.ring_lifts())            # кольца подряд, без подъёма фрезы между ними
             else:
                 for q in cl:
                     moves += contour_moves([(q, True)], cs)
@@ -675,7 +731,7 @@ SORTS = {
 def _rank(p) -> int:
     if p.op == "drill":
         return 0
-    if p.op == "pocket":
+    if p.op in ("pocket", "engrave"):
         return 1
     return 3 if p.real_side == "out" else 2
 

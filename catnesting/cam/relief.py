@@ -99,6 +99,11 @@ def profile_passes(paths, thickness: float) -> list:
     for p in paths:
         if not p.enabled or not p.tool.is_profile:
             continue
+        if p.op == "engrave":                                   # каждое кольцо — отдельный проход на своей глубине
+            for q, z in zip(p.contours(None), p.ring_depths()):
+                if z >= 0.02:
+                    out.append((np.vstack([q, q[:1]]), max(thickness - z, 0.0), p.tool))
+            continue
         moves = path_moves(p)
         zs = [m.z for m in moves if m.kind == "feed" and m.z is not None]
         if not zs:

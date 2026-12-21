@@ -557,7 +557,11 @@ class Sketch:
         A, B = self._group_region(fe), self._group_region(se)
         if not A or not B:
             return 0, "Нужны два замкнутых контура (разомкнутые — «Склеить концы»).", set()
-        acc = combine(op, B, A)
+        if op == "union":
+            from .boolean import union_hollow
+            acc = union_hollow(B, A)
+        else:
+            acc = combine(op, B, A)
         if not acc:
             return 0, {"diff": "Результат пуст: второй объект целиком внутри первого — вырезать нечего.",
                        "inter": "Объекты не пересекаются."}.get(op, "Результат пуст."), set()
@@ -588,7 +592,11 @@ class Sketch:
         regs = [self._region(e) for e in shut]
         acc = regs[0]
         for r in regs[1:]:
-            acc = combine(op, acc, r)
+            if op == "union":
+                from .boolean import union_hollow
+                acc = union_hollow(acc, r)
+            else:
+                acc = combine(op, acc, r)
             if not acc and op != "inter":
                 break
         if not acc:                                                    # ничего не получилось — исходные контуры НЕ трогаем
