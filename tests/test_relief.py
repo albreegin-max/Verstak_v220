@@ -22,7 +22,8 @@ def _vpath(depth=4.0):
 
 def test_profile_tool_not_stepped_but_relief():
     s = solid.build_solid(200, 200, 16.0, [_vpath()])
-    assert not s.levels
+    assert all(not l.floor for l in s.levels)                # только «окно» в верхней грани под рельеф
+    assert s.levels and s.levels[-1].loops
     assert s.relief is not None and len(s.rquads) > 100
     assert s.relief.zmin < 16.0 - 1.0
 

@@ -37,3 +37,27 @@ def test_import_dxf_and_solid(tmp_path):
     p = default_path(L, t, 16.0, op="cut", side="out", depth=3.0, single_pass=True)
     sol = build_solid(200, 200, 16.0, [p])
     assert sol.relief is not None and sol.relief.zmin < 16.0 - 0.5
+
+
+def test_profile_nodes_axis_right_keeps_true_arc():
+    from catnesting.cam.profile_dxf import profile_nodes_from_segments
+    from catnesting.core.geometry import LineSeg, arc_seg
+    from catnesting.cam import profile_edit as pe
+    # левая половина, ось справа на X=283 (не X=0!)
+    segs = [LineSeg((271, 100), (271, 88)), arc_seg((271, 76), 12, 0, 90), LineSeg((283, 76), (287, 76))]
+    nodes, how = profile_nodes_from_segments(segs)
+    assert nodes[0][:2] == [0.0, 0.0] and nodes[1][:2] == [4.0, 0.0]
+    assert abs(nodes[2][2]) == 12.0 and nodes[-1][:2] == [16.0, 24.0]
+    pr = pe.flatten(nodes)
+    assert max(p[0] for p in pr) == 16.0 and len(pr) > 25          # дуга мелко разбита, ρ не уехало в сотни
+
+
+def test_left_half_roundtrip_through_sketch_entity():
+    from catnesting.cam.profile_dxf import nodes_to_left_poly, profile_nodes_from_segments
+    from catnesting.sketch.model import Entity
+    for r in (12.0, -12.0):
+        nodes = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [16.0, 12.0, r], [16.0, 24.0, 0.0]]
+        pts, bul = nodes_to_left_poly(nodes)
+        assert pts[2][0] == -16.0
+        back, _ = profile_nodes_from_segments(Entity(kind="poly", pts=pts, bulges=bul, closed=False).segments(), "zero")
+        assert [[round(v, 3) for v in n] for n in back] == nodes
