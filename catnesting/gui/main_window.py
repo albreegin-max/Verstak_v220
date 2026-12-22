@@ -265,11 +265,11 @@ class MainWindow(QMainWindow):
             self.roast = True
 
         try:
-            self.theme_mode = str(QSettings("CatNesting", "CatNesting").value("theme", "auto"))
+            self.theme_mode = str(QSettings("CatNesting", "CatNesting").value("theme", "dark"))
         except Exception:  # noqa: BLE001
-            self.theme_mode = "auto"
+            self.theme_mode = "dark"
         if self.theme_mode not in THEME_ORDER:
-            self.theme_mode = "auto"
+            self.theme_mode = "dark"
         try:
             self.lang = "en" if str(QSettings("CatNesting", "CatNesting").value("lang", "ru")) == "en" else "ru"
         except Exception:  # noqa: BLE001
@@ -3368,24 +3368,90 @@ def _install_excepthook():
     sys.excepthook = hook
 
 
+def _paint_splash(w: int = 760, h: int = 420):
+    """Стартовая плашка нового бренда, рисуется кодом: тёмное «стекло», логотип «В» с оранжевой чертой, тонкие линии."""
+    from PySide6.QtCore import QPointF, QRectF
+    from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+    pm = QPixmap(w, h)
+    pm.fill(QColor(11, 13, 16))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setRenderHint(QPainter.TextAntialiasing, True)
+    bg = QLinearGradient(0, 0, w, h)
+    bg.setColorAt(0.0, QColor(12, 14, 17))
+    bg.setColorAt(1.0, QColor(22, 26, 33))
+    p.fillRect(0, 0, w, h, bg)
+    # тонкие линии «траектории» справа: вложенные контуры детали, один — оранжевый
+    for k in range(7):
+        r = QRectF(w * 0.58 + k * 13, 62 + k * 13, w * 0.36 - k * 26, h - 124 - k * 26)
+        path = QPainterPath()
+        path.addRoundedRect(r, 46 - k * 4, 46 - k * 4)
+        pen = QPen(QColor(255, 122, 26, 210) if k == 3 else QColor(255, 255, 255, 26 - k * 2), 1.0)
+        pen.setCosmetic(True)
+        p.setPen(pen)
+        p.drawPath(path)
+    # стеклянная панель слева: светлая кромка и блик сверху
+    panel = QRectF(34, 34, w * 0.52, h - 68)
+    gl = QLinearGradient(0, panel.top(), 0, panel.bottom())
+    gl.setColorAt(0.0, QColor(255, 255, 255, 24))
+    gl.setColorAt(0.4, QColor(255, 255, 255, 9))
+    gl.setColorAt(1.0, QColor(255, 255, 255, 5))
+    p.setBrush(gl)
+    p.setPen(QPen(QColor(255, 255, 255, 46), 1.0))
+    p.drawRoundedRect(panel, 18, 18)
+    hl = QLinearGradient(panel.left(), 0, panel.right(), 0)
+    hl.setColorAt(0.0, QColor(255, 255, 255, 0))
+    hl.setColorAt(0.5, QColor(255, 255, 255, 70))
+    hl.setColorAt(1.0, QColor(255, 255, 255, 0))
+    p.setPen(QPen(hl, 1.0))
+    p.drawLine(QPointF(panel.left() + 24, panel.top() + 1), QPointF(panel.right() - 24, panel.top() + 1))
+    # логотип: скруглённый квадрат, буква «В», оранжевая диагональ
+    lx, ly, ls = panel.left() + 36, panel.top() + 38, 96.0
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(QColor(255, 255, 255, 120), 1.4))
+    p.drawRoundedRect(QRectF(lx, ly, ls, ls), 22, 22)
+    f = QFont()
+    f.setPixelSize(64)
+    f.setWeight(QFont.Medium)
+    p.setFont(f)
+    p.setPen(QColor(236, 238, 242))
+    p.drawText(QRectF(lx, ly, ls, ls), Qt.AlignCenter, "В")
+    p.setPen(QPen(QColor(255, 122, 26), 3.0, Qt.SolidLine, Qt.RoundCap))
+    p.drawLine(QPointF(lx + ls * 0.22, ly + ls * 0.84), QPointF(lx + ls * 0.86, ly + ls * 0.16))
+    # название и девиз
+    f2 = QFont()
+    f2.setPixelSize(46)
+    f2.setWeight(QFont.Light)
+    f2.setLetterSpacing(QFont.AbsoluteSpacing, 9)
+    p.setFont(f2)
+    p.setPen(QColor(240, 242, 246))
+    p.drawText(QPointF(lx, ly + ls + 74), "ВЕРСТАК")
+    f3 = QFont()
+    f3.setPixelSize(13)
+    f3.setWeight(QFont.Medium)
+    f3.setLetterSpacing(QFont.AbsoluteSpacing, 4)
+    p.setFont(f3)
+    p.setPen(QColor(255, 122, 26))
+    p.drawText(QPointF(lx + 2, ly + ls + 104), "ОТ ИДЕИ ДО ПРОЕКТА")
+    # версия и тонкая полоска загрузки
+    f4 = QFont()
+    f4.setPixelSize(12)
+    p.setFont(f4)
+    p.setPen(QColor(141, 148, 160))
+    p.drawText(QRectF(panel.left() + 36, panel.bottom() - 46, panel.width() - 72, 20), Qt.AlignLeft | Qt.AlignVCenter, f"версия {__version__}")
+    p.setPen(QPen(QColor(255, 255, 255, 30), 1.0))
+    p.drawLine(QPointF(panel.left() + 36, panel.bottom() - 20), QPointF(panel.right() - 36, panel.bottom() - 20))
+    p.setPen(QPen(QColor(255, 122, 26), 1.6, Qt.SolidLine, Qt.RoundCap))
+    p.drawLine(QPointF(panel.left() + 36, panel.bottom() - 20), QPointF(panel.left() + 36 + panel.width() * 0.28, panel.bottom() - 20))
+    p.end()
+    return pm
+
+
 def _make_splash():
-    """Заставка при запуске: картинка + номер версии. Не удалась — просто без заставки."""
+    """Заставка при запуске (новый бренд, рисуется кодом). Не удалась — просто без заставки."""
     try:
-        import base64
-        from PySide6.QtGui import QColor, QPainter, QPixmap
         from PySide6.QtWidgets import QSplashScreen
-        from .splash_data import JPG_B64
-        pm = QPixmap()
-        pm.loadFromData(base64.b64decode(JPG_B64))
-        pm = pm.scaledToWidth(720, Qt.SmoothTransformation)
-        p = QPainter(pm)
-        p.setPen(QColor(200, 205, 210))
-        f = QFont()
-        f.setPointSize(10)
-        p.setFont(f)
-        p.drawText(pm.rect().adjusted(0, 0, -22, -16), Qt.AlignRight | Qt.AlignBottom, f"версия {__version__}")
-        p.end()
-        sp = QSplashScreen(pm, Qt.WindowStaysOnTopHint)
+        sp = QSplashScreen(_paint_splash(), Qt.WindowStaysOnTopHint)
         sp.show()
         return sp
     except Exception:  # noqa: BLE001

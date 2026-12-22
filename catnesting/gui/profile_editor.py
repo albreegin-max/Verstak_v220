@@ -6,12 +6,12 @@ import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPolygonF
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout,
                                QInputDialog, QLabel, QMenu, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from ..cam import profile_edit as pe
 
-ACC = QColor(120, 200, 70)
+ACC = QColor(255, 122, 26)
 ORANGE = QColor(255, 140, 0)
 
 
@@ -38,7 +38,7 @@ class EditCanvas(QWidget):
         self.ed = ed
         self.sel = -1
         self._drag = False
-        self.setMinimumSize(460, 440)
+        self.setMinimumSize(300, 240)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
 
@@ -254,7 +254,7 @@ class Preview(QWidget):
         super().__init__()
         self.mode, self.title = mode, title
         self.data = None
-        self.setMinimumSize(250, 200)
+        self.setMinimumSize(160, 110)
 
     def set_state(self, **kw):
         self.data = kw
@@ -377,12 +377,23 @@ class ProfileEditor(QDialog):
         self.setWindowTitle("Профиль фрезы — редактор")
         from PySide6.QtGui import QGuiApplication
         scr = QGuiApplication.primaryScreen().availableGeometry()
-        self.resize(min(1500, int(scr.width() * 0.92)), min(860, int(scr.height() * 0.88)))   # не вылезать за экран
+        self.resize(min(1400, int(scr.width() * 0.85)), min(780, int(scr.height() * 0.80)))   # не вылезать за экран
         self.setMaximumSize(scr.width(), scr.height())
+        self.setMinimumSize(480, 360)
         self.nodes = [list(map(float, n)) + [0.0] * (3 - len(n)) for n in nodes] or pe.default_nodes(D, H)
         self.D, self.H, self.grid, self.snap = D, H, 0.5, True
         self._sync = False
-        root = QVBoxLayout(self)
+        from PySide6.QtWidgets import QScrollArea
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+        scroll = QScrollArea()                           # содержимое прокручивается: окно никогда не больше экрана, кнопки ОК/Отмена всегда видны
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        content = QWidget()
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
+        root = QVBoxLayout(content)
+        root.setContentsMargins(0, 0, 0, 0)
         head = QHBoxLayout()
         f1, f2 = QFormLayout(), QFormLayout()
         self.sp_D = _spin(1, 200, D)
@@ -417,6 +428,7 @@ class ProfileEditor(QDialog):
         # --- вкладка «Рисование»: настоящий эскиз; рисуем ЛЕВУЮ половину слева от оси (вертикаль X=0), справа показан зеркальный призрак
         from .sketch_tab import SketchTab
         self.sk_tab = SketchTab()
+        self.sk_tab.set_compact()
         self.sk_tab.view.guides.append(("v", 0.0))
         self.sk_tab.view.mirror_x = 0.0
         self.sk_tab.view.grid = 0.5
@@ -471,7 +483,7 @@ class ProfileEditor(QDialog):
         self.bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.bb.accepted.connect(self.accept)
         self.bb.rejected.connect(self.reject)
-        root.addWidget(self.bb)
+        outer.addWidget(self.bb)
         hint = QLabel("Рисуйте от кончика: клик в пустом месте — новая точка в конце, клик по линии — вставить точку, "
                       "перетаскивание — двигать, ПКМ по точке — дуга/удалить, Delete — удалить.")
         hint.setWordWrap(True)

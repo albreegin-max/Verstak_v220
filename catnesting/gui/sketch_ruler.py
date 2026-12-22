@@ -90,9 +90,14 @@ class Ruler(QWidget):
         vp = self.view.viewport().mapFromGlobal(ev.globalPosition().toPoint())
         sp = self.view.mapToScene(vp)
         v = sp.y() if self.h else sp.x()
+        inside = self.view.viewport().rect().contains(vp)
+        if inside and ev.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier):       # Ctrl/Shift: прилипание к узлам, серединам, линиям, пересечениям
+            pt = self.view._snap(sp, False, True)
+            return (pt[1] if self.h else pt[0]), inside
+        self.view._set_snap(0, 0, None)
         if self.view.grid > 0:
             v = round(v / self.view.grid) * self.view.grid
-        return v, self.view.viewport().rect().contains(vp)
+        return v, inside
 
     def mousePressEvent(self, ev):
         if ev.button() == Qt.LeftButton and not self.view.mode3d:
@@ -111,6 +116,7 @@ class Ruler(QWidget):
             return
         self._gd = False
         v, inside = self._drag_value(ev)
+        self.view._set_snap(0, 0, None)
         self.view.guide_preview = None
         if inside:
             self.view.add_guide((("h" if self.h else "v"), v))

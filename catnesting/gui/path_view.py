@@ -14,7 +14,7 @@ from ..cam.paths import PLUNGE_SYMBOL, CamPath, Loop, nearest_snap, project_to_l
 
 COL_OUTER = QColor(120, 190, 255)
 COL_INNER = QColor(255, 160, 90)
-COL_SEL = QColor(139, 224, 74)
+COL_SEL = QColor(255, 122, 26)
 COL_DONE = QColor(110, 118, 130)
 COL_DRILL = QColor(230, 110, 230)
 COL_POCKET = QColor(240, 215, 80)
@@ -47,7 +47,7 @@ class LoopItem(QGraphicsPathItem):
             pen = QPen(COL_SEL, 0)
             pen.setCosmetic(True)
             pen.setWidthF(2.6)
-            self.setBrush(QBrush(QColor(139, 224, 74, 70)))
+            self.setBrush(QBrush(QColor(255, 122, 26, 70)))
         else:
             pen = QPen(COL_DONE if self.done else base, 0)
             pen.setCosmetic(True)

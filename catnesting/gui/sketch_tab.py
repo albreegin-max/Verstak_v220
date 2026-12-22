@@ -118,6 +118,7 @@ class SketchView(QGraphicsView):
     viewChanged = Signal()        # сдвиг/масштаб — для линеек
     close_requested = Signal()
     combine_requested = Signal()
+    weld_requested = Signal()
     export_requested = Signal()
     import_requested = Signal()
     ungroup_requested = Signal()
@@ -172,6 +173,7 @@ class SketchView(QGraphicsView):
         self.axis_cb = None            # колбэк режима «отразить от линии»
         self.pick_exclude: set = set()
         self.snap_note = ""
+        self.snap_hit = None           # (x, y, вид) — куда сейчас «прилипли»: вид node | mid | line | cross | guide
         self.mat_lookup = None         # callable(имя) -> Material | None (для заливки материалом)
         self._tex_cache: dict = {}
         self.measure = None            # последний замер рулеткой: (a, b)
@@ -230,7 +232,7 @@ class SketchView(QGraphicsView):
             lay = self.sk.layers.get(e.layer)
             if e.hidden or (lay is not None and not lay.visible):
                 continue
-            o = e.outline(max(0.02, 0.6 / s))
+            o = e.outline(max(0.005, 0.25 / s))
             if len(o) < 2:
                 continue
             path = QPainterPath(QPointF(float(o[0][0]), float(o[0][1])))
@@ -243,7 +245,7 @@ class SketchView(QGraphicsView):
                 path.setFillRule(Qt.OddEvenFill)
                 for e2 in self.sk.entities:
                     if e2.group == e.group and e2.id != e.id and e2.is_closed() and not e2.hidden:
-                        o2 = e2.outline(max(0.02, 0.6 / s))
+                        o2 = e2.outline(max(0.005, 0.25 / s))
                         if len(o2) >= 3:
                             sub = QPainterPath(QPointF(float(o2[0][0]), float(o2[0][1])))
                             for x, y in o2[1:]:
@@ -272,12 +274,12 @@ class SketchView(QGraphicsView):
             pen = QPen(col, 0)
             if e.lw > 0:                       # заданная толщина — в мм чертежа, но не тоньше 1.4 px на экране
                 pen.setCosmetic(False)
-                pen.setWidthF(max(e.lw, (2.6 if selected else 1.4) / s))
+                pen.setWidthF(max(e.lw, (1.9 if selected else 1.0) / s))
                 pen.setCapStyle(Qt.RoundCap)
                 pen.setJoinStyle(Qt.RoundJoin)
             else:
                 pen.setCosmetic(True)
-                pen.setWidthF(2.6 if selected else 1.4)
+                pen.setWidthF(1.9 if selected else 1.0)
             it.setPen(pen)
             if self.mode3d and e.is_closed() and kind == "panel" and not nofill:
                 it.setBrush(QBrush(QColor(col.red(), col.green(), col.blue(), 45)))
@@ -448,6 +450,7 @@ class SketchView(QGraphicsView):
                 if len(o) >= 2:
                     p.drawPolyline(QPolygonF([QPointF(ax2 - float(a), float(b)) for a, b in o]))
         if self.mode3d or (not self.guides and self.guide_preview is None):
+            self._draw_snap_glyph(p)
             return
         cx, cy = rect.center().x(), rect.center().y()
         big = (rect.width() + rect.height()) * 2.0 + 1e4
@@ -463,6 +466,62 @@ class SketchView(QGraphicsView):
             pen.setCosmetic(True)
             p.setPen(pen)
             p.drawLine(QPointF(mx - ux * big, my - uy * big), QPointF(mx + ux * big, my + uy * big))
+        self._draw_snap_glyph(p)
+
+    _SNAP_TITLE = {"node": "узел", "mid": "середина", "line": "на линии", "cross": "пересечение", "guide": "вспомогательная"}
+
+    def _set_snap(self, x, y, kind):
+        old = self.snap_hit
+        self.snap_hit = None if kind is None else (float(x), float(y), kind)
+        if old != self.snap_hit:
+            self.viewport().update()
+
+    def _draw_snap_glyph(self, p):
+        """Значок привязки у курсора, как в CorelDRAW: квадрат — узел, треугольник — середина, крест — пересечение,
+        кружок с чертой — точка на линии, ромб — вспомогательная линия."""
+        h = self.snap_hit
+        if h is None or self.mode3d:
+            return
+        x, y, kind = h
+        c = self.mapFromScene(QPointF(x, y))
+        p.save()
+        p.resetTransform()
+        p.setRenderHint(QPainter.Antialiasing, True)
+        col = QColor(255, 122, 26)
+        halo = QPen(QColor(0, 0, 0, 150), 3.4)
+        main = QPen(col, 1.6)
+        cx, cy, r = float(c.x()), float(c.y()), 6.0
+        shapes = []
+        if kind == "node":
+            shapes.append(QPolygonF([QPointF(cx - r, cy - r), QPointF(cx + r, cy - r), QPointF(cx + r, cy + r), QPointF(cx - r, cy + r), QPointF(cx - r, cy - r)]))
+        elif kind == "mid":
+            shapes.append(QPolygonF([QPointF(cx - r, cy + r * 0.8), QPointF(cx + r, cy + r * 0.8), QPointF(cx, cy - r), QPointF(cx - r, cy + r * 0.8)]))
+        elif kind == "cross":
+            shapes.append(QPolygonF([QPointF(cx - r, cy - r), QPointF(cx + r, cy + r)]))
+            shapes.append(QPolygonF([QPointF(cx - r, cy + r), QPointF(cx + r, cy - r)]))
+        elif kind == "guide":
+            shapes.append(QPolygonF([QPointF(cx - r, cy), QPointF(cx, cy - r), QPointF(cx + r, cy), QPointF(cx, cy + r), QPointF(cx - r, cy)]))
+        if kind == "line":
+            for pen in (halo, main):
+                p.setPen(pen)
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(QPointF(cx, cy), r * 0.75, r * 0.75)
+                p.drawLine(QPointF(cx - r * 1.3, cy), QPointF(cx + r * 1.3, cy))
+        else:
+            for pen in (halo, main):
+                p.setPen(pen)
+                p.setBrush(Qt.NoBrush)
+                for sh in shapes:
+                    p.drawPolyline(sh)
+        f = p.font()
+        f.setPixelSize(11)
+        p.setFont(f)
+        txt = self._SNAP_TITLE.get(kind, "")
+        p.setPen(QColor(0, 0, 0, 170))
+        p.drawText(QPointF(cx + 11, cy - 9), txt)
+        p.setPen(col)
+        p.drawText(QPointF(cx + 10, cy - 10), txt)
+        p.restore()
 
     def _nearest_seg(self, ents, x, y):
         """Ближайший к точке отрезок контуров ents: (расстояние, p0, p1)."""
@@ -651,7 +710,10 @@ class SketchView(QGraphicsView):
                     gx, gy, note = p[0] + u[0] * t, p[1] + u[1] * t, "вспомогательная"
             pt = (gx, gy)
         self.snap_note = note
-        if ortho and self.pts:
+        kind = {"узел": "node", "середина": "mid", "на линии": "line", "пересечение": "cross",
+                "пересечение вспомогательных": "guide", "вспомогательная": "guide"}.get(note)
+        self._set_snap(pt[0], pt[1], kind)
+        if ortho and self.pts and not note:
             ax, ay = self.pts[-1]
             pt = (pt[0], ay) if abs(pt[0] - ax) >= abs(pt[1] - ay) else (ax, pt[1])
         return pt
@@ -735,8 +797,13 @@ class SketchView(QGraphicsView):
         self.rebuild()
 
     # ------------------------------------------------------------------ команды
+    def leaveEvent(self, ev):
+        self._set_snap(0, 0, None)
+        super().leaveEvent(ev)
+
     def set_tool(self, t: str):
         self.tool = t
+        self._set_snap(0, 0, None)
         self.pts = []
         self._clear_ghost()
         self.ne.reset()
@@ -905,7 +972,7 @@ class SketchView(QGraphicsView):
         if self.tool.startswith("bool_"):
             self._bool_click(sp)
             return
-        self.commit_point(self._snap(sp, bool(ev.modifiers() & Qt.ShiftModifier), bool(ev.modifiers() & Qt.ControlModifier)))
+        self.commit_point(self._snap(sp, bool(ev.modifiers() & Qt.ShiftModifier), bool(ev.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier))))
         self._update_ghost()
 
     def _select_press(self, sp, mods):
@@ -962,23 +1029,28 @@ class SketchView(QGraphicsView):
     def _start_move(self, sp, grab=None):
         """Подготовка переноса: исходные копии выбранных + неподвижные точки привязки (узлы и 9 точек рамки каждого объекта)."""
         orig = {e.id: copy.deepcopy(e) for e in self.sk.entities if e.id in self.sel}
-        static = []
+        static, kinds = [], []
+
+        def add(pts, kind):
+            pts = list(pts)
+            static.extend(pts)
+            kinds.extend([kind] * len(pts))
         others = []
         for e in self._visible_ents():
             if e.id not in self.sel:
-                static += e.snap_points()
-                static += self._box9(e.bbox())
-                static += _seg_mids(e)                                    # середины линий
+                add(e.snap_points(), "node")
+                add(self._box9(e.bbox()), "node")
+                add(_seg_mids(e), "mid")                                  # середины линий
                 others.append(e)
-        static += self._guide_nodes()
+        add(self._guide_nodes(), "guide")
         if len(others) <= 30:                                             # пересечения чужих объектов между собой
             outs = [e.outline(0.2) for e in others]
             for i in range(len(outs)):
                 for j in range(i + 1, len(outs)):
                     if len(outs[i]) > 1 and len(outs[j]) > 1:
-                        static += [tuple(q) for q in _intersections(outs[i], outs[j])]
+                        add([tuple(q) for q in _intersections(outs[i], outs[j])], "cross")
         p0 = grab if grab is not None else (sp.x(), sp.y())
-        self._mv = {"p0": p0, "orig": orig, "moved": False, "static": static, "px0": self.mapFromScene(sp), "p00": (sp.x(), sp.y())}
+        self._mv = {"p0": p0, "orig": orig, "moved": False, "static": static, "kinds": kinds, "px0": self.mapFromScene(sp), "p00": (sp.x(), sp.y())}
 
     # ---- маркеры габаритной рамки (как в CorelDRAW): 8 точек растягивания + центр
     _OPP = {"tl": "br", "tc": "bc", "tr": "bl", "ml": "mr", "mr": "ml", "bl": "tr", "bc": "tc", "br": "tl"}
@@ -1093,13 +1165,18 @@ class SketchView(QGraphicsView):
             moving += self._box9((min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs)))
         if mv.get("p00") != mv["p0"]:                                     # взялись за центр: он и есть ведущая точка
             moving = [mv["p0"]]
-        best, bd = None, tol
+        best, bd, hit = None, tol, None
+        kinds = mv.get("kinds") or []
         for mx, my in moving:
-            for sx, sy in mv["static"]:
+            for k, (sx, sy) in enumerate(mv["static"]):
                 ddx, ddy = sx - (mx + dx), sy - (my + dy)
                 d = math.hypot(ddx, ddy)
                 if d < bd:
-                    best, bd = (ddx, ddy), d
+                    best, bd, hit = (ddx, ddy), d, (sx, sy, kinds[k] if k < len(kinds) else "node")
+        if hit is not None:
+            self._set_snap(*hit)
+        else:
+            self._set_snap(0, 0, None)
         if best is not None:
             dx, dy = dx + best[0], dy + best[1]
         elif self.grid > 0:
@@ -1140,7 +1217,7 @@ class SketchView(QGraphicsView):
             self._mv_update(sp, ev.modifiers())
             return
         if self._gdrag is not None and 0 <= self._gdrag < len(self.guides):
-            pt = self._snap(sp, False, bool(ev.modifiers() & Qt.ControlModifier))
+            pt = self._snap(sp, False, bool(ev.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)))
             g = self.guides[self._gdrag]
             if g[0] == "h":
                 self.guides[self._gdrag] = ("h", pt[1])
@@ -1158,7 +1235,10 @@ class SketchView(QGraphicsView):
             if hn != self._hcur:                                   # курсор-стрелки над маркерами рамки: по диагонали, горизонтали, вертикали
                 self._hcur = hn
                 self.viewport().setCursor(self._HCUR[hn] if hn else tool_cursor("select"))
-        pt = self._snap(sp, bool(ev.modifiers() & Qt.ShiftModifier), bool(ev.modifiers() & Qt.ControlModifier))
+        mods = ev.modifiers()
+        pt = self._snap(sp, bool(mods & Qt.ShiftModifier), bool(mods & (Qt.ControlModifier | Qt.ShiftModifier)))
+        if self.tool == "select" and not (mods & (Qt.ControlModifier | Qt.ShiftModifier)) and self._drag is None:
+            self._set_snap(0, 0, None)                              # в «Выборе» без Ctrl/Shift значок не нужен
         self.cursor = pt
         if self.tool == "node" and self.ne.move(sp, ev.modifiers()):
             self.status.emit(f"X {pt[0]:.2f}   Y {pt[1]:.2f}")
@@ -1177,10 +1257,11 @@ class SketchView(QGraphicsView):
             self._box = (self._box[0], sp)
             self._update_box()
         self._update_ghost()
-        self.status.emit(f"X {pt[0]:.2f}   Y {pt[1]:.2f}" + (f"   ·   ΔX {pt[0] - self.pts[0][0]:.2f}  ΔY {pt[1] - self.pts[0][1]:.2f}" if self.tool == "measure" and self.pts else "") + (f"   ·   привязка: {self.snap_note}" if self.snap_note and ev.modifiers() & Qt.ControlModifier else "") + (
+        self.status.emit(f"X {pt[0]:.2f}   Y {pt[1]:.2f}" + (f"   ·   ΔX {pt[0] - self.pts[0][0]:.2f}  ΔY {pt[1] - self.pts[0][1]:.2f}" if self.tool == "measure" and self.pts else "") + (f"   ·   привязка: {self.snap_note}" if self.snap_note and ev.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier) else "") + (
             f"   ·   длина {math.hypot(pt[0] - self.pts[-1][0], pt[1] - self.pts[-1][1]):.2f}" if self.pts else ""))
 
     def mouseReleaseEvent(self, ev):
+        self._set_snap(0, 0, None)
         if self._pan is not None:
             self._pan = None
             self.setCursor(Qt.ArrowCursor)
@@ -1343,6 +1424,7 @@ class SketchView(QGraphicsView):
             m.addAction("Преобразовать в кривую\tCtrl+Q").triggered.connect(self.to_curve_sel)
             m.addSeparator()
             m.addAction("Объединить").triggered.connect(self.combine_requested.emit)
+            m.addAction("Слияние (только внешний контур)").triggered.connect(self.weld_requested.emit)
             m.addAction("Разъединить").triggered.connect(self.ungroup_requested.emit)
         if m.actions():
             m.addSeparator()
@@ -1658,6 +1740,7 @@ class XformDialog(QDialog):
 class SketchTab(QWidget):
     def __init__(self, to_layout=None, materials=None, parent=None, material_of=None):
         super().__init__(parent)
+        self.compact = False                # встроенный в другое окно (редактор фрезы): без лишних панелей, раскладку панелей не запоминаем
         self.to_layout = to_layout          # callable(RawDrawing, имя) -> None
         self.materials = materials or (lambda: [])      # callable() -> [(название, толщина)]
         self.sk = Sketch()
@@ -1761,6 +1844,7 @@ class SketchTab(QWidget):
         for n, (name, fn, tip) in enumerate((
                 ("close", self._close_sel, "<b>Замкнуть выбранные векторы</b><br>Несколько линий с близкими концами склеиваются в один контур, одиночная разомкнутая кривая замыкается прямым сегментом"),
                 ("combine", self._combine, "<b>Объединить</b><br>Собрать выбранное в один объект (выбирается и двигается целиком)"),
+                ("weld", self._weld, "<b>Слияние</b><br>Выбранные фигуры сливаются по пересечению в одну: остаётся только внешний контур, все внутренние (дыры, вложенные фигуры) удаляются. Не путать с «Объединить» (собрать в один объект с дырами)"),
                 ("ungroup", self._ungroup, "<b>Разъединить</b><br>Разбить объединённый объект"),
                 ("union", lambda: self._bool("union"), "<b>Объединение</b><br>Кликните первый объект, затем второй: второй станет суммой обоих (первый остаётся)"),
                 ("diff", lambda: self._bool("diff"), "<b>Вырез</b><br>Кликните первый объект, затем второй: первый вырежет свой контур из второго (первый остаётся)"),
@@ -1929,6 +2013,7 @@ class SketchTab(QWidget):
         self.view.nudge.connect(self._nudge)
         self.view.close_requested.connect(self._close_sel)
         self.view.combine_requested.connect(self._combine)
+        self.view.weld_requested.connect(self._weld)
         self.view.ungroup_requested.connect(self._ungroup)
         self.view.request_tool.connect(self._tool)
         self.view.export_requested.connect(self._export)
@@ -1955,7 +2040,19 @@ class SketchTab(QWidget):
     def _dock_settings(self):
         return QSettings("Verstak", "sketch_panels")
 
+    def set_compact(self):
+        """Компактный вид для встраивания: оставляем инструменты, «Свойства» и «Углы»; слои, выравнивание и ввод — прячем."""
+        self.compact = True
+        for d in (self.dk_side, self.dk_align, self.dk_bot):
+            d.hide()
+        self.dk_corners.show()
+        self.dk_corners.raise_()
+        self.mw.setMinimumSize(200, 150)
+
     def hideEvent(self, ev):
+        if self.compact:
+            super().hideEvent(ev)
+            return
         try:
             self._dock_settings().setValue("state2", self.mw.saveState())
         except Exception:
@@ -2062,6 +2159,16 @@ class SketchTab(QWidget):
         n = self.sk.combine_objects(self.view.sel)
         self.lb_status.setText(f"Объединено объектов: {n}." if n else "Выберите два и больше объектов.")
         self.view.set_sel(set(self.view.sel))
+
+    def _weld(self):
+        ids = self._sel_ids()
+        if not ids:
+            return
+        n, msg, new = self.sk.weld(ids)
+        self.lb_status.setText(msg)
+        if n:
+            self.view.rebuild()
+            self.view.set_sel(new)
 
     def _ungroup(self):
         n = self.sk.ungroup(self.view.sel)

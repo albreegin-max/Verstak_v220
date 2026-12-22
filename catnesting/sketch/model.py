@@ -453,7 +453,7 @@ class Sketch:
         self.snapshot()
         ids = []
         for lp in loops:
-            ne = Entity("poly", layer, [tuple(map(float, p)) for p in lp], [0.0] * len(lp), True, tool=tool)
+            ne = loop_entity(lp, layer, tool=tool)
             self.add(ne, snap=False)
             ids.append(ne.id)
         if group and len(ids) > 1:
@@ -572,7 +572,7 @@ class Sketch:
         g = max([e.group for e in self.entities] + [0]) + 1 if len(acc) > 1 else 0
         ids = set()
         for lp in acc:
-            ne = Entity("poly", layer, [tuple(map(float, p)) for p in lp], [0.0] * len(lp), True)
+            ne = loop_entity(lp, layer)
             ne.id = self._next
             ne.group = g
             self._next += 1
@@ -612,13 +612,46 @@ class Sketch:
         g = max([e.group for e in self.entities] + [0]) + 1 if len(acc) > 1 else 0
         made = 0
         for lp in acc:
-            ne = Entity("poly", layer, [tuple(map(float, p)) for p in lp], [0.0] * len(lp), True)
+            ne = loop_entity(lp, layer)
             ne.id = self._next
             ne.group = g                                               # деталь с дырами — один объект (внешний контур + дыры)
             self._next += 1
             self.entities.append(ne)
             made += 1
         return made, f"Создано контуров: {made}" + (" (один объект с дырами)." if made > 1 else ".")
+
+    def weld(self, ids) -> tuple[int, str, set]:
+        """Слияние (Weld в Corel): все выбранные замкнутые фигуры сливаются по пересечению в одну, остаётся только
+        внешний контур — вложенные и внутренние контуры (дыры) исчезают. Исходные объекты заменяются результатом."""
+        from .boolean import combine, _region_area
+        ents = [e for e in (self.get(i) for i in self.group_ids(set(ids))) if e is not None and e.is_closed()]
+        if not ents:
+            return 0, "Выберите замкнутые контуры.", set()
+        acc = None
+        for e in ents:
+            r = self._region(e)
+            if not r:
+                continue
+            acc = r if acc is None else combine("union", acc, r)
+        if not acc:
+            return 0, "Результат пуст.", set()
+        outer = [lp for lp in acc if _region_area([lp]) > 0]            # дыры (по часовой) отбрасываем
+        if not outer:
+            return 0, "Результат пуст.", set()
+        self.snapshot()
+        layer = ents[0].layer
+        kill = {e.id for e in ents}
+        self.entities = [e for e in self.entities if e.id not in kill]
+        g = max([e.group for e in self.entities] + [0]) + 1 if len(outer) > 1 else 0
+        new = set()
+        for lp in outer:
+            ne = loop_entity(lp, layer)
+            ne.id = self._next
+            ne.group = 0
+            self._next += 1
+            self.entities.append(ne)
+            new.add(ne.id)
+        return len(new), f"Слияние: контуров {len(new)} (внутренние контуры удалены).", new
 
     # ------------------------------------------------------------ толщина материала и «глухое/сквозное»
     def blind_report(self, old_t: float, new_t: float) -> list[str]:
@@ -821,7 +854,7 @@ class Sketch:
         sk = Sketch(name)
         sk.layers.clear()
         for p in raw.paths:
-            segs = p.segments
+            segs = bzpath.cubic_pieces(p.segments)
             if len(segs) == 1 and isinstance(segs[0], EllipseSeg):
                 s = segs[0]
                 r = float(np.hypot(*s.u))
@@ -857,6 +890,19 @@ class Sketch:
             sk.layers["FK_16"] = Layer("FK_16", layer_color("FK_16"))
         sk._undo.clear()
         return sk
+
+
+def loop_entity(lp, layer: str, **kw) -> "Entity":
+    """Замкнутый контур из точек → объект. Если в контуре есть гладкие участки — настоящая кривая Безье (как в Corel),
+    иначе обычный многоугольник."""
+    from .fitcurve import fit_polygon
+    pts = [tuple(map(float, p)) for p in lp]
+    nodes = fit_polygon(pts, True)
+    if nodes:
+        e = Entity("path", layer, [], [], True, **kw)
+        e.bz = nodes
+        return e
+    return Entity("poly", layer, pts, [0.0] * len(pts), True, **kw)
 
 
 def _seg_bulge(s) -> float:

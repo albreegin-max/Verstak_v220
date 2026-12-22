@@ -5,7 +5,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 
 FG = QColor(214, 222, 235)
-ACC = QColor(139, 224, 74)
+ACC = QColor(255, 122, 26)
 RED = QColor(235, 90, 80)
 BLUE = QColor(110, 170, 255)
 S = 28
@@ -106,7 +106,7 @@ def _draw(name: str, p: QPainter):
         b.addEllipse(QPointF(18, 14), 8, 8)
         res = {"union": a.united(b), "diff": a.subtracted(b), "inter": a.intersected(b)}[name]
         p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(QColor(139, 224, 74, 190)))
+        p.setBrush(QBrush(QColor(255, 122, 26, 190)))
         p.drawPath(res)
         p.setBrush(Qt.NoBrush)
         pen = _pen(FG, 1.3)
@@ -114,6 +114,18 @@ def _draw(name: str, p: QPainter):
         p.setPen(_pen(FG, 1.4))
         p.drawPath(a)
         p.drawPath(b)
+    elif name == "weld":
+        a = QPainterPath()
+        a.addEllipse(QPointF(11, 14), 8, 8)
+        b = QPainterPath()
+        b.addEllipse(QPointF(18, 14), 8, 8)
+        res = a.united(b)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(QColor(255, 122, 26, 190)))
+        p.drawPath(res)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(_pen(FG, 1.4))
+        p.drawPath(res)
     elif name == "undo":
         pa = QPainterPath(QPointF(8, 12))
         pa.cubicTo(QPointF(12, 6), QPointF(24, 8), QPointF(23, 19))

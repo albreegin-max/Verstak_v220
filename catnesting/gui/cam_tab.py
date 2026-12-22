@@ -27,7 +27,7 @@ def kind_pixmap(kind: str, size: int = 56) -> QPixmap:
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     k = size / 56.0
-    steel, dark, acc = QColor(170, 176, 186), QColor(70, 76, 86), QColor(139, 224, 74)
+    steel, dark, acc = QColor(170, 176, 186), QColor(70, 76, 86), QColor(255, 122, 26)
     p.setPen(QPen(dark, 1.2 * k))
     p.setBrush(steel)
     p.drawRect(QRectF(21 * k, 2 * k, 14 * k, 18 * k))                    # хвостовик
@@ -1103,7 +1103,7 @@ class MachinePage(QWidget):
         s = Section("Режим создания траекторий", True)
         s.setObjectName("FeatureBox")
         s.setAttribute(Qt.WA_StyledBackground, True)
-        s.setStyleSheet("#FeatureBox { border: 1px solid #8be04a; border-radius: 10px; background: rgba(139,224,74,0.05); }")
+        s.setStyleSheet("#FeatureBox { border: 1px solid #ff7a1a; border-radius: 10px; background: rgba(255,122,26,0.05); }")
         self.mode = "manual"
         self.bg = QButtonGroup(self)
         for i, (k, t) in enumerate(self.MODES):
@@ -1765,7 +1765,7 @@ class MachinePage(QWidget):
     def _style_state(it, on: bool):
         """Правая колонка: ● включена (зелёная), ○ выключена (серая); клик переключает."""
         it.setText(1, "●" if on else "○")
-        it.setForeground(1, QBrush(QColor(139, 224, 74) if on else QColor(120, 126, 138)))
+        it.setForeground(1, QBrush(QColor(255, 122, 26) if on else QColor(120, 126, 138)))
         it.setTextAlignment(1, Qt.AlignCenter)
         it.setToolTip(1, "Включена — клик отключит" if on else "Выключена — клик включит")
         f = it.font(0)
@@ -2193,7 +2193,7 @@ class CamTab(QWidget):
         b.setCursor(Qt.PointingHandCursor)
         b.setToolTip(f"Удалить станок «{name}»")
         b.setStyleSheet("QPushButton{background:transparent;border:none;border-radius:9px;color:#8a93a3;font-size:14px;padding:0;}"
-                        "QPushButton:hover{background:rgba(139,224,74,0.25);color:#ffffff;}")
+                        "QPushButton:hover{background:rgba(255,122,26,0.25);color:#ffffff;}")
         b.clicked.connect(lambda *_: self._close_machine(self._names.index(name)) if name in self._names else None)
         return b
 

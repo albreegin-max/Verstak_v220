@@ -58,6 +58,35 @@ def segments(nodes, closed) -> list[Segment]:
 
 
 # ------------------------------------------------------------------ из других объектов
+def ellipse_cubics(s: EllipseSeg) -> list[CubicSeg]:
+    """Эллипс/дуга эллипса → кубики Безье (не больше 90° на кусок, точность ~1e-4 радиуса)."""
+    sweep = s.t1 - s.t0
+    k = max(1, int(math.ceil(abs(sweep) / (math.pi / 2) - 1e-9)))
+    th = sweep / k
+    kap = 4.0 / 3.0 * math.tan(th / 4.0)
+    out = []
+    for j in range(k):
+        t0, t1 = s.t0 + th * j, s.t0 + th * (j + 1)
+        p0, p3 = s.point(t0)[0], s.point(t1)[0]
+        d0 = -s.u * math.sin(t0) + s.v * math.cos(t0)
+        d3 = -s.u * math.sin(t1) + s.v * math.cos(t1)
+        out.append(CubicSeg(p0, p0 + kap * d0, p3 - kap * d3, p3))
+    return out
+
+
+def cubic_pieces(segs) -> list:
+    """Сплайны (NURBS) заменяются кубиками Безье; остальное без изменений."""
+    from ..core.geometry import SplineSeg
+    out = []
+    for sg in segs:
+        if isinstance(sg, SplineSeg):
+            from ..export.writers import spline_to_cubics
+            out += spline_to_cubics(sg, 0.005)
+        else:
+            out.append(sg)
+    return out
+
+
 def from_segments(segs, closed: bool):
     """Список сегментов (Line/Ellipse/Cubic) -> узлы. Дуги режутся на кубические куски не больше 90°."""
     nodes: list[BNode] = []
@@ -84,7 +113,8 @@ def from_segments(segs, closed: bool):
                 P2 = P3 - kap * r * np.array([-math.sin(a1), math.cos(a1)])
                 out.append((P0, P1, P2, P3))
             return out
-        # прочее (эллипс, сплайн) — ломаной
+        if isinstance(s, EllipseSeg):                 # эллипс — настоящими кубическими кривыми
+            return [(c.p0, c.p1, c.p2, c.p3) for c in ellipse_cubics(s)]
         o = s.flatten(0.02)
         return [(o[i], None, None, o[i + 1]) for i in range(len(o) - 1)]
 
