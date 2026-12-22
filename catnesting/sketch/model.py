@@ -569,15 +569,7 @@ class Sketch:
         layer = se[0].layer
         kill = {e.id for e in se}
         self.entities = [e for e in self.entities if e.id not in kill]
-        g = max([e.group for e in self.entities] + [0]) + 1 if len(acc) > 1 else 0
-        ids = set()
-        for lp in acc:
-            ne = loop_entity(lp, layer)
-            ne.id = self._next
-            ne.group = g
-            self._next += 1
-            self.entities.append(ne)
-            ids.add(ne.id)
+        ids = set(self._place_region(acc, layer))
         return len(ids), f"Готово: объектов {len(ids)}" + (" (контур с дырами — один объект)." if len(ids) > 1 else "."), ids
 
     def boolean(self, op: str, ids_ordered, keep_sources: bool = False) -> tuple[int, str]:
@@ -609,49 +601,68 @@ class Sketch:
         if not keep_sources:
             kill = {e.id for e in shut}
             self.entities = [e for e in self.entities if e.id not in kill]
-        g = max([e.group for e in self.entities] + [0]) + 1 if len(acc) > 1 else 0
-        made = 0
-        for lp in acc:
-            ne = loop_entity(lp, layer)
-            ne.id = self._next
-            ne.group = g                                               # деталь с дырами — один объект (внешний контур + дыры)
-            self._next += 1
-            self.entities.append(ne)
-            made += 1
+        made = len(self._place_region(acc, layer))
         return made, f"Создано контуров: {made}" + (" (один объект с дырами)." if made > 1 else ".")
 
+    def _place_region(self, acc, layer: str, tool: str = "") -> list:
+        """Область (внешние против часовой, дыры по часовой) → объекты. Каждая связная часть с дырами — один объект
+        (группа), отдельные острова — отдельные объекты."""
+        from .boolean import points_in_region
+        outers = [lp for lp in acc if _signed(lp) > 0]
+        holes = [lp for lp in acc if _signed(lp) <= 0]
+        comp = [[o] for o in outers]
+        for h in holes:
+            best, ba = None, None
+            for k, o in enumerate(outers):
+                if bool(points_in_region(h[:1], [o])[0]):
+                    a = abs(_signed(o))
+                    if ba is None or a < ba:
+                        best, ba = k, a
+            if best is None:
+                comp.append([h[::-1].copy()])                    # потерянная дыра — самостоятельный контур
+            else:
+                comp[best].append(h)
+        ids = []
+        g = max([e.group for e in self.entities] + [0])
+        for loops in comp:
+            grp = 0
+            if len(loops) > 1:
+                g += 1
+                grp = g
+            for lp in loops:
+                ne = loop_entity(lp, layer, tool=tool)
+                ne.id = self._next
+                ne.group = grp
+                self._next += 1
+                self.entities.append(ne)
+                ids.append(ne.id)
+        return ids
+
     def weld(self, ids) -> tuple[int, str, set]:
-        """Слияние (Weld в Corel): все выбранные замкнутые фигуры сливаются по пересечению в одну, остаётся только
-        внешний контур — вложенные и внутренние контуры (дыры) исчезают. Исходные объекты заменяются результатом."""
-        from .boolean import combine, _region_area
+        """Слияние (Weld в Corel): выбранные объекты сливаются по пересечению в один контур. У каждого объекта (в том числе
+        «деталь с дырами») свои дыры сохраняются; пропадают только контуры, перекрытые другим объектом. Отдельная фигура
+        внутри другой просто растворяется в ней. Исходные объекты заменяются результатом."""
+        from .boolean import combine
         ents = [e for e in (self.get(i) for i in self.group_ids(set(ids))) if e is not None and e.is_closed()]
         if not ents:
             return 0, "Выберите замкнутые контуры.", set()
-        acc = None
+        objs: dict = {}
         for e in ents:
-            r = self._region(e)
+            objs.setdefault(e.group if e.group else ("s", e.id), []).append(e)
+        acc = None
+        for lst in objs.values():
+            r = self._group_region(lst)
             if not r:
                 continue
             acc = r if acc is None else combine("union", acc, r)
         if not acc:
             return 0, "Результат пуст.", set()
-        outer = [lp for lp in acc if _region_area([lp]) > 0]            # дыры (по часовой) отбрасываем
-        if not outer:
-            return 0, "Результат пуст.", set()
         self.snapshot()
         layer = ents[0].layer
         kill = {e.id for e in ents}
         self.entities = [e for e in self.entities if e.id not in kill]
-        g = max([e.group for e in self.entities] + [0]) + 1 if len(outer) > 1 else 0
-        new = set()
-        for lp in outer:
-            ne = loop_entity(lp, layer)
-            ne.id = self._next
-            ne.group = 0
-            self._next += 1
-            self.entities.append(ne)
-            new.add(ne.id)
-        return len(new), f"Слияние: контуров {len(new)} (внутренние контуры удалены).", new
+        new = set(self._place_region(acc, layer))
+        return len(new), f"Слияние: контуров {len(new)}.", new
 
     # ------------------------------------------------------------ толщина материала и «глухое/сквозное»
     def blind_report(self, old_t: float, new_t: float) -> list[str]:
@@ -890,6 +901,12 @@ class Sketch:
             sk.layers["FK_16"] = Layer("FK_16", layer_color("FK_16"))
         sk._undo.clear()
         return sk
+
+
+def _signed(lp) -> float:
+    a = np.asarray(lp, float)
+    x, y = a[:, 0], a[:, 1]
+    return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
 
 
 def loop_entity(lp, layer: str, **kw) -> "Entity":

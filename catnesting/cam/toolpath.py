@@ -38,6 +38,9 @@ class CamSettings:
     ramp_angle: float = 60.0       # макс. угол врезания, °
     ramp_len: float = 10.0         # макс. длина рампы, мм
     ramp_start: float = 1.0        # начальная высота врезания над уровнем, мм
+    tab_n: int = 0                 # перемычки (tabs): сколько штук на контур (0 — без перемычек)
+    tab_w: float = 6.0             # длина перемычки вдоль контура, мм
+    tab_h: float = 3.0             # высота перемычки над низом плиты, мм
 
 
 def _area(p: np.ndarray) -> float:
@@ -213,9 +216,11 @@ def _bulge_move(p0, p1, b: float, f=None) -> Move:
                 r=(r if abs(b) <= 1 else -r), f=f)
 
 
-def _cut_loop(q: np.ndarray, cs: CamSettings, z: float | None) -> list[Move]:
-    """Замкнутый контур, начиная с q[0], на текущей глубине: дуги G2/G3 там, где отрезки ложатся на дугу."""
-    pts = np.vstack([q, q[:1]])
+def _cut_poly(pts: np.ndarray, cs: CamSettings) -> list[Move]:
+    """Ломаная pts (первая точка — где стоим) на текущей глубине: дуги G2/G3 там, где отрезки ложатся на дугу."""
+    pts = np.asarray(pts, float)
+    if len(pts) < 2:
+        return []
     if not cs.arcs:
         return [Move("feed", x=float(x), y=float(y), f=cs.feed) for x, y in pts[1:]]
     fa = fit_arcs(pts, cs.arc_tol)
@@ -226,6 +231,61 @@ def _cut_loop(q: np.ndarray, cs: CamSettings, z: float | None) -> list[Move]:
             mv.append(Move("feed", x=float(end[0]), y=float(end[1]), f=cs.feed))
         else:
             mv.append(_bulge_move(pt, end, b, cs.feed))
+    return mv
+
+
+def _cut_loop(q: np.ndarray, cs: CamSettings, z: float | None) -> list[Move]:
+    """Замкнутый контур, начиная с q[0], на текущей глубине."""
+    return _cut_poly(np.vstack([q, q[:1]]), cs)
+
+
+def tab_zones(per: float, n: int, w: float) -> list[tuple[float, float]]:
+    """Перемычки по длине контура: n штук с равными промежутками, каждая длиной w; первая — не у самого начала (там врезание)."""
+    if n <= 0 or w <= 0 or per <= 0:
+        return []
+    n = max(1, min(n, int(per // (w * 3.0)) or 1))
+    return [(per * (k + 0.5) / n - w / 2.0, per * (k + 0.5) / n + w / 2.0) for k in range(n)]
+
+
+def _split_by_length(q: np.ndarray, zones) -> list[tuple[np.ndarray, bool]]:
+    """Замкнутый контур q (с q[0] в начале) → куски вдоль него: (ломаная, это_перемычка?). Границы перемычек вставляются точками."""
+    pts = np.vstack([q, q[:1]])
+    seg = np.hypot(*np.diff(pts, axis=0).T)
+    cum = np.r_[0.0, np.cumsum(seg)]
+    per = float(cum[-1])
+    cuts = sorted({0.0, per, *[min(max(a, 0.0), per) for z in zones for a in z]})
+
+    def at(s_: float):
+        k = int(np.searchsorted(cum, s_, side="right")) - 1
+        k = min(max(k, 0), len(seg) - 1)
+        t = 0.0 if seg[k] < 1e-12 else (s_ - cum[k]) / seg[k]
+        return pts[k] + (pts[k + 1] - pts[k]) * t
+
+    out = []
+    for a, b in zip(cuts[:-1], cuts[1:]):
+        if b - a < 1e-6:
+            continue
+        mid = at(a), *[pts[k] for k in range(len(pts)) if a + 1e-9 < cum[k] < b - 1e-9], at(b)
+        in_tab = any(za - 1e-9 <= (a + b) / 2 <= zb + 1e-9 for za, zb in zones)
+        out.append((np.array(mid, float), in_tab))
+    return out
+
+
+def _cut_loop_tabs(q: np.ndarray, cs: CamSettings, z: float) -> list[Move]:
+    """Контур на глубине z с перемычками: на их участках фреза поднимается до верха перемычки и опускается обратно."""
+    per = float(np.sum(np.hypot(*(np.roll(q, -1, axis=0) - q).T)))
+    zones = tab_zones(per, cs.tab_n, cs.tab_w)
+    z_top = -(cs.thickness - cs.tab_h)
+    if not zones or z >= z_top - 1e-6 or cs.tab_h <= 0 or cs.tab_h >= cs.thickness:
+        return _cut_loop(q, cs, z)
+    mv: list[Move] = []
+    for pts, tab in _split_by_length(q, zones):
+        if tab:
+            mv.append(Move("feed", z=float(z_top), f=cs.plunge_feed))
+            mv += [Move("feed", x=float(x), y=float(y), f=cs.feed) for x, y in pts[1:]]
+            mv.append(Move("feed", z=float(z), f=cs.plunge_feed))
+        else:
+            mv += _cut_poly(pts, cs)
     return mv
 
 
@@ -328,7 +388,7 @@ def contour_moves(loops, cs: CamSettings) -> list[Move]:
             mv.append(Move("rapid", z=cs.clearance))
             for z in zs:
                 mv.append(Move("feed", z=z, f=cs.plunge_feed))
-                mv += _cut_loop(q, cs, z)
+                mv += _cut_loop_tabs(q, cs, z) if cs.tab_n else _cut_loop(q, cs, z)
             mv.append(Move("rapid", z=cs.home_z))
             continue
         ent = _Entry(q, cs)
@@ -336,7 +396,8 @@ def contour_moves(loops, cs: CamSettings) -> list[Move]:
         mv.append(Move("rapid", z=cs.ramp_start))
         for z in zs:
             mv += ent.descend(z_prev, z)                    # вход на каждом проходе — заново, под заданным углом
-            mv += _cut_loop(ent.loop_from_here(), cs, z)    # дальше — по контуру на постоянной глубине
+            lp = ent.loop_from_here()
+            mv += _cut_loop_tabs(lp, cs, z) if cs.tab_n else _cut_loop(lp, cs, z)    # дальше — по контуру на постоянной глубине
             z_prev = z
         mv.append(Move("rapid", z=cs.home_z))
     return mv

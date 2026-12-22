@@ -2524,9 +2524,9 @@ class SketchTab(QWidget):
         self.tree.blockSignals(False)
 
     def _info(self):
-        n = len(self.view.sel)
+        sel = [e for e in self.sk.entities if e.id in self.view.sel]
+        n = len(sel)
         if n:
-            sel = [e for e in self.sk.entities if e.id in self.view.sel]
             bs = [e.bbox() for e in sel]
             w = max(b[2] for b in bs) - min(b[0] for b in bs)
             h = max(b[3] for b in bs) - min(b[1] for b in bs)

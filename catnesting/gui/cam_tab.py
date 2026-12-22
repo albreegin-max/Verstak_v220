@@ -582,6 +582,13 @@ class PathDialog(QDialog):
         self.single.setToolTip("Без разбиения по шагу фрезы и без чистового прохода. Для тонкого материала или мелких деталей.")
         self.feed = _d(0, 60, (path.feed or path.tool.feed) / 1000.0, 2, " м/мин", 0.5)
         self.pfeed = _d(0, 60, (path.plunge_feed or path.tool.plunge_feed) / 1000.0, 2, " м/мин", 0.5)
+        self.tabs = QSpinBox()
+        self.tabs.setRange(0, 40)
+        self.tabs.setValue(int(getattr(path, "tabs", 0)))
+        self.tabs.setSpecialValueText("нет")
+        self.tabs.setToolTip("Перемычки удерживают деталь на последних проходах: фреза поднимается над ними и не дорезает плиту.\nТолько для реза насквозь.")
+        self.tab_w = _d(1, 100, getattr(path, "tab_w", 6.0), 1, " мм", 0.5)
+        self.tab_h = _d(0.5, 50, getattr(path, "tab_h", 3.0), 1, " мм", 0.5)
         f.addRow("Название", self.name)
         f.addRow("Фреза", self.tool)
         f.addRow("Тип обработки", self.op)
@@ -597,6 +604,9 @@ class PathDialog(QDialog):
         f.addRow("Последний проход", self.last)
         f.addRow("Подача резания", self.feed)
         f.addRow("Подача врезания", self.pfeed)
+        f.addRow("Перемычки, шт.", self.tabs)
+        f.addRow("Длина перемычки", self.tab_w)
+        f.addRow("Высота перемычки", self.tab_h)
         lay = QVBoxLayout(self)
         lay.addLayout(f)
         self.lb = QLabel()
@@ -624,6 +634,9 @@ class PathDialog(QDialog):
         p.single_pass = self.single.isChecked()
         p.feed = self.feed.value() * 1000.0
         p.plunge_feed = self.pfeed.value() * 1000.0
+        p.tabs = self.tabs.value()
+        p.tab_w = self.tab_w.value()
+        p.tab_h = self.tab_h.value()
 
 
 class OpPreview(QWidget):
@@ -840,6 +853,80 @@ class PathTree(QTreeWidget):
         self.reorder.emit(ks, tgt, after)
 
 
+class AutoRulesDialog(QDialog):
+    """Правила автоматического режима для станка: фреза на каждую операцию, перемычки, что создавать."""
+
+    def __init__(self, tools: list, rules, machine: str = "", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Правила автомата — {machine}" if machine else "Правила автомата")
+        self.setMinimumWidth(520)
+        self.tools = tools
+        self.rules = rules
+        lay = QVBoxLayout(self)
+        intro = QLabel("Для каждой операции — своя фреза. «Подобрать сам» — программа возьмёт подходящую из фрез станка. "
+                       "Если заданная фреза не помещается в контур, берётся меньшая из фрез станка.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        form = QFormLayout()
+        self.rows = {}
+        for key, title, tip in (("drill", "Сверление отверстий", "Отверстие с диаметром фрезы (±5%) сверлится по центру. Здесь — предпочтительная фреза; остальные подбираются по диаметру отверстия."),
+                                ("pocket", "Пазы и выборки", "Несквозные пазы и выборки (слои NZ_…)"),
+                                ("inner", "Внутренние контуры", "Вырезы и большие отверстия насквозь; фреза идёт внутри контура"),
+                                ("outer", "Внешние контуры", "Контур детали; фреза идёт снаружи")):
+            row = QHBoxLayout()
+            on = QCheckBox()
+            on.setChecked(bool(getattr(rules, "do_" + key)))
+            cb = QComboBox()
+            cb.addItem("Подобрать сам", 0)
+            for t in tools:
+                cb.addItem(f"№{t.number}  Ø{t.diameter:g}  {t.name}", t.number)
+            cb.setCurrentIndex(max(0, cb.findData(int(getattr(rules, key + "_tool", 0)))))
+            cb.setToolTip(tip)
+            on.toggled.connect(cb.setEnabled)
+            cb.setEnabled(on.isChecked())
+            row.addWidget(on)
+            row.addWidget(cb, 1)
+            w = QWidget()
+            w.setLayout(row)
+            row.setContentsMargins(0, 0, 0, 0)
+            form.addRow(title, w)
+            self.rows[key] = (on, cb)
+        lay.addLayout(form)
+        tabs = QFormLayout()
+        self.tabs = QSpinBox()
+        self.tabs.setRange(0, 40)
+        self.tabs.setValue(int(rules.tabs))
+        self.tabs.setSpecialValueText("без перемычек")
+        self.tab_w = _d(1, 100, rules.tab_w, 1, " мм", 0.5)
+        self.tab_h = _d(0.5, 50, rules.tab_h, 1, " мм", 0.5)
+        tabs.addRow("Перемычки на внешнем контуре", self.tabs)
+        tabs.addRow("Длина перемычки", self.tab_w)
+        tabs.addRow("Высота перемычки", self.tab_h)
+        lay.addLayout(tabs)
+        self.climb = QCheckBox("Попутное фрезерование")
+        self.climb.setChecked(rules.climb)
+        self.replace = QCheckBox("Заменять траектории, которые уже есть у контуров")
+        self.replace.setChecked(rules.replace)
+        self.all_sheets = QCheckBox("Создать на всех листах раскладки, а не только на текущем")
+        self.all_sheets.setChecked(rules.all_sheets)
+        for c in (self.climb, self.replace, self.all_sheets):
+            lay.addWidget(c)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def values(self):
+        from ..cam.autoplan import AutoRules
+        d = {}
+        for key, (on, cb) in self.rows.items():
+            d["do_" + key] = on.isChecked()
+            d[key + "_tool"] = int(cb.currentData() or 0)
+        d.update(tabs=self.tabs.value(), tab_w=self.tab_w.value(), tab_h=self.tab_h.value(), climb=self.climb.isChecked(),
+                 replace=self.replace.isChecked(), all_sheets=self.all_sheets.isChecked())
+        return AutoRules.from_dict(d)
+
+
 class MachinePage(QWidget):
     """Страница одного станка. Левая колонка: красная кнопка, станок, фрезы, режим; в центре — лист; справа — список траекторий."""
     back_requested = Signal()
@@ -875,6 +962,7 @@ class MachinePage(QWidget):
         sa.setFixedWidth(360)
         sa.setFrameShape(QFrame.NoFrame)
         sa.setWidget(left)
+        self.left_sa = sa
         root.addWidget(sa)
         # --- центр
         mid = QVBoxLayout()
@@ -980,35 +1068,33 @@ class MachinePage(QWidget):
             b.clicked.connect(fn)
             row.addWidget(b)
         right.addLayout(row)
-        b_sort = QPushButton("Сортировать…")
-        _iconize(b_sort, "sort", 18)
-        b_sort.setToolTip("Быстро упорядочить список: сначала сверление и внутренние, потом внешние; по фрезам; деталь за деталью.")
-        b_sort.clicked.connect(self._sort_menu)
-        right.addWidget(b_sort)
-        b_clear = QPushButton("Очистить список траекторий")
-        _iconize(b_clear, "clear", 18)
-        b_clear.clicked.connect(self._clear_paths)
-        right.addWidget(b_clear)
-        b_apart = QPushButton("Вырезать отдельно")
-        _iconize(b_apart, "cut", 18)
-        b_apart.setToolTip("Выделите деталь на листе: появится отдельный лист этого станка с одной деталью у нуля стола и её траекториями.")
-        b_apart.clicked.connect(self._cut_apart)
-        right.addWidget(b_apart)
-        b_move = QPushButton("Сдвинуть деталь…")
-        _iconize(b_move, "move_part", 18)
-        b_move.setToolTip("Выделите деталь (или её контур) и задайте сдвиг по осям станка X и Y, мм. Траектории и точки врезания переедут вместе с ней.\nВ раскладке деталь не меняется — только в программе станка.")
-        b_move.clicked.connect(self._move_part)
-        right.addWidget(b_move)
-        b_map = QPushButton("Загрузить DXF-карту раскроя…")
-        _iconize(b_map, "map", 18)
-        b_map.setToolTip("Готовый DXF (сохранённый «Верстаком»: слои SHEET, CUT_OUTER, CUT_INNER…) сразу попадает на вкладку ЧПУ отдельным листом — без раскладки.\nРазмер листа берётся из рамки SHEET.")
-        b_map.clicked.connect(self._load_cut_map)
-        right.addWidget(b_map)
-        self.btn_unextra = QPushButton("Убрать отдельный лист")
-        _iconize(self.btn_unextra, "remove", 18)
+        from PySide6.QtGui import QAction
+        from PySide6.QtWidgets import QMenu, QSizePolicy, QToolButton
+        more = QToolButton()
+        more.setText("Ещё…")
+        more.setPopupMode(QToolButton.InstantPopup)
+        more.setCursor(Qt.PointingHandCursor)
+        more.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        more.setMinimumHeight(30)
+        menu = QMenu(more)
+        for text, tip, fn in (("Сортировать…", "Быстро упорядочить список: сначала сверление и внутренние, потом внешние; по фрезам; деталь за деталью.", self._sort_menu),
+                              ("Очистить список траекторий", "", self._clear_paths),
+                              ("Вырезать отдельно", "Выделите деталь на листе: появится отдельный лист этого станка с одной деталью у нуля стола и её траекториями.", self._cut_apart),
+                              ("Сдвинуть деталь…", "Выделите деталь (или её контур) и задайте сдвиг по осям станка X и Y, мм. Траектории и точки врезания переедут вместе с ней.\nВ раскладке деталь не меняется — только в программе станка.", self._move_part),
+                              ("Загрузить DXF-карту раскроя…", "Готовый DXF (сохранённый «Верстаком»: слои SHEET, CUT_OUTER, CUT_INNER…) сразу попадает на вкладку ЧПУ отдельным листом — без раскладки.\nРазмер листа берётся из рамки SHEET.", self._load_cut_map)):
+            a = QAction(text, menu)
+            if tip:
+                a.setToolTip(tip)
+                a.setStatusTip(tip)
+            a.triggered.connect(lambda _=False, f=fn: f())
+            menu.addAction(a)
+        menu.addSeparator()
+        self.btn_unextra = QAction("Убрать отдельный лист", menu)         # доступно, только если выбран отдельный лист
         self.btn_unextra.setEnabled(False)
-        self.btn_unextra.clicked.connect(self._remove_extra)
-        right.addWidget(self.btn_unextra)
+        self.btn_unextra.triggered.connect(lambda *_: self._remove_extra())
+        menu.addAction(self.btn_unextra)
+        more.setMenu(menu)
+        right.addWidget(more)
         self.btn_check = QPushButton("Проверить перед G-кодом")
         _iconize(self.btn_check, "check_ok", 18)
         self.btn_check.setToolTip("Предупреждения: выход за поле, глубина, фреза не помещается, дубли и т. п. Ничего не блокирует.")
@@ -1031,11 +1117,22 @@ class MachinePage(QWidget):
         self._ctx: dict = {}
         self.extra: dict = {}
         self._extra_n = 0
+        self._phase = "paths"
+        self.set_phase("paths")
         self.refresh()
+
+    def set_phase(self, phase: str):
+        """Шаг раздела «Производство»: paths — фрезы, слои, создание и правка траекторий; program — проверка, 3D-симуляция, G-код."""
+        self._phase = phase
+        prog = phase == "program"
+        self.left_sa.setVisible(not prog)
+        self.btn_check.setVisible(prog)
+        self.btn_save.setVisible(prog)
+        self.view_tabs.setCurrentIndex(1 if prog else 0)
 
     # ----- разделы
     def _section_machine(self) -> QWidget:
-        s = Section("Станок", True)
+        s = Section("Станок", False)
         self.cb_machine = QComboBox()
         self.cb_machine.currentIndexChanged.connect(self._machine_changed)
         self.cb_machine.currentIndexChanged.connect(lambda *_: hasattr(self, "lst_tools") and self._fill_tools())
@@ -1064,7 +1161,7 @@ class MachinePage(QWidget):
         grow.addWidget(bg)
         s.form.addRow("Тип фрез", grow)
         self.lst_tools = QListWidget()
-        self.lst_tools.setMinimumHeight(380)
+        self.lst_tools.setMinimumHeight(260)
         from PySide6.QtCore import QSize
         self.lst_tools.setIconSize(QSize(36, 36))
         self.lst_tools.itemDoubleClicked.connect(lambda *_: self._edit_tool())
@@ -1115,6 +1212,10 @@ class MachinePage(QWidget):
         self.lb_mode = QLabel()
         self.lb_mode.setWordWrap(True)
         s.form.addRow(self.lb_mode)
+        self.btn_rules = QPushButton("Правила автомата…")
+        self.btn_rules.setToolTip("Какая фреза на какую операцию, перемычки, что создавать")
+        self.btn_rules.clicked.connect(self._edit_rules)
+        s.form.addRow(self.btn_rules)
         self._set_mode("manual")
         return s
 
@@ -1291,9 +1392,14 @@ class MachinePage(QWidget):
         self.mode = k
         txt = {"manual": "Вы выбираете фрезу и векторы сами. Если фреза не подходит — программа предупредит.",
                "semi": "Кликайте детали в порядке обработки — программа подберёт фрезы и создаст траектории по слоям.",
-               "auto": "Программа сама: сначала отверстия и пазы, затем малые детали, потом большие."}[k]
+               "auto": "Одна кнопка: сверление → пазы и выборки → внутренние → внешние контуры (с перемычками). Фрезы — по правилам станка; "
+                       "глубина — по слоям эскиза и толщине плиты. Результат можно править в списке траекторий."}[k]
         if hasattr(self, "lb_mode"):
             self.lb_mode.setText(txt)
+        if hasattr(self, "btn_rules"):
+            self.btn_rules.setVisible(k == "auto")
+        if hasattr(self, "btn_make"):
+            self.btn_make.setText("Создать траектории автоматически" if k == "auto" else "Создать траектории")
 
     # ----- листы, контуры, траектории
     def _load_sheets(self, c: dict):
@@ -1851,10 +1957,93 @@ class MachinePage(QWidget):
         it = self.lst_tools.currentItem()
         return self.tools[int(it.data(Qt.UserRole))] if it is not None else None
 
+    def _rules_key(self) -> str:
+        return "auto_rules/" + (self.cb_machine.currentText() or "default")
+
+    def _load_rules(self):
+        import json
+        from PySide6.QtCore import QSettings
+        from ..cam.autoplan import AutoRules
+        try:
+            return AutoRules.from_dict(json.loads(str(QSettings("CatNesting", "CatNesting").value(self._rules_key(), "") or "{}")))
+        except Exception:  # noqa: BLE001
+            return AutoRules()
+
+    def _machine_tools(self) -> list:
+        mach = self.cb_machine.currentText()
+        return [t for t in self.tools if (not t.machine or not mach or t.machine == mach) and t.kind in READY_KINDS and not t.is_profile]
+
+    def _edit_rules(self) -> bool:
+        import json
+        from PySide6.QtCore import QSettings
+        d = AutoRulesDialog(sorted(self._machine_tools(), key=lambda t: t.number), self._load_rules(), self.cb_machine.currentText(), self)
+        if d.exec() != QDialog.Accepted:
+            return False
+        QSettings("CatNesting", "CatNesting").setValue(self._rules_key(), json.dumps(d.values().to_dict()))
+        return True
+
+    def _make_auto(self):
+        from PySide6.QtCore import QSettings
+        from ..cam.autoplan import build_paths, plan, summary
+        if not QSettings("CatNesting", "CatNesting").contains(self._rules_key()) and not self._edit_rules():
+            return                                                    # первый запуск на станке: сначала правила
+        rules = self._load_rules()
+        c = self._ctx
+        th = c.get("thickness") or 0.0
+        if th <= 0:
+            th = 16.0
+            QMessageBox.information(self, "Толщина плиты", "Толщина материала не задана — принято 16 мм (Материалы → Толщина).")
+        mach = self.cb_machine.currentText()
+        cur = self._cur_sheet()
+        sheets = sorted(k for k in self.sheet_loops if k < 1000) if rules.all_sheets else [cur]
+        m = self._cur_machine()
+        total = 0
+        skipped_all: list = []
+        lines = []
+        last_summary = ""
+        for i in sheets:
+            loops = list(self.sheet_loops.get(i, []))
+            bad = self._outside_parts(i)
+            if bad:
+                loops = [l for l in loops if l.part not in bad]
+            lst = self.sheet_paths.setdefault(i, [])
+            have = {p.loop.id for p in lst}
+            try:
+                o = m.table_geometry(*self._dims(i))[1] if m else (0.0, 0.0)
+            except Exception:  # noqa: BLE001
+                o = (0.0, 0.0)
+            steps, skipped = plan(loops, rules, self.tools, th, mach, have, o)
+            new = build_paths(steps, rules, th)
+            if rules.replace and new:
+                ids = {p.loop.id for p in new}
+                keep = {p.loop.id: p.start_xy for p in lst if p.loop.id in ids}
+                lst[:] = [p for p in lst if p.loop.id not in ids]
+                for p in new:
+                    if keep.get(p.loop.id) is not None:
+                        p.start_xy = keep[p.loop.id]
+            lst.extend(new)
+            total += len(new)
+            skipped_all += skipped
+            if len(sheets) > 1 and new:
+                lines.append(f"Лист {i + 1}: {len(new)}")
+            if i == cur:
+                last_summary = summary(steps, skipped)
+        self._refresh_view()
+        msg = f"Автоматически создано траекторий: {total}."
+        if len(sheets) == 1:
+            msg += "\n" + last_summary
+        elif lines:
+            msg += " " + "; ".join(lines)
+        self.lb_sel.setText(msg)
+        if skipped_all:
+            det = "\n".join(f"• {l.name or 'контур'} ({l.layer}): {why}" for l, why in skipped_all[:12])
+            QMessageBox.warning(self, "Автоматический режим", f"{msg}\n\nНе создано для {len(skipped_all)} контуров:\n{det}" + ("\n…" if len(skipped_all) > 12 else ""))
+        elif total == 0:
+            QMessageBox.information(self, "Автоматический режим", "Новых траекторий нет: у всех контуров они уже созданы (включите «Заменять…» в правилах) или операции выключены.")
+
     def _make(self):
-        if self.mode != "manual":
-            QMessageBox.information(self, "Режим создания траекторий",
-                                    "Автоматический режим — следующий этап разработки. Пока работает ручной режим.")
+        if self.mode == "auto":
+            self._make_auto()
             return
         ids = self.view.selected_ids()
         if not ids:
@@ -1981,7 +2170,7 @@ class MachinePage(QWidget):
         src = lst[ks[0]]
         for k in ks[1:]:                       # несколько траекторий: параметры первой переносятся на остальные (кроме названия и точки врезания)
             p = lst[k]
-            for fld in ("tool", "op", "depth_value", "side", "climb", "plunge", "thickness", "depth_extra", "last_pass", "first_pass", "feed", "plunge_feed", "allowance", "single_pass"):
+            for fld in ("tool", "op", "depth_value", "side", "climb", "plunge", "thickness", "depth_extra", "last_pass", "first_pass", "feed", "plunge_feed", "allowance", "single_pass", "tabs", "tab_w", "tab_h"):
                 setattr(p, fld, getattr(src, fld))
         self._refresh_view(select=ks)
 
@@ -2100,10 +2289,12 @@ class CamTab(QWidget):
     """Вкладка «ЧПУ»: по странице на каждый станок (своя ориентация, свой список фрез, все листы раскроя)."""
     back_requested = Signal()
     machines_requested = Signal()
+    names_changed = Signal()
 
     def __init__(self, get_context, parent=None):
         super().__init__(parent)
         from PySide6.QtWidgets import QTabWidget
+        self._phase = "paths"
         self.get_context = get_context
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -2132,6 +2323,7 @@ class CamTab(QWidget):
                 w.deleteLater()
             for m in ms:
                 pg = MachinePage(self.get_context, m.name)
+                pg.set_phase(self._phase)
                 pg.machines_requested.connect(self._machines_dialog)
                 k = self.tabs.addTab(pg, m.name)
                 self.tabs.tabBar().setTabButton(k, QTabBar.RightSide, self._close_button(m.name))
@@ -2142,6 +2334,14 @@ class CamTab(QWidget):
         pg = self.tabs.currentWidget()
         if pg is not None:
             pg.refresh()
+        self.names_changed.emit()
+
+    def set_phase(self, phase: str):
+        self._phase = phase
+        for k in range(self.tabs.count()):
+            pg = self.tabs.widget(k)
+            if pg is not None and hasattr(pg, "set_phase"):
+                pg.set_phase(phase)
 
     def export_state(self) -> dict:
         """Всё, что сделано на вкладке ЧПУ: траектории, фрезы, отдельные листы и карты раскроя — по станкам."""

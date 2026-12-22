@@ -304,11 +304,12 @@ class MainWindow(QMainWindow):
         self.sketch_tab = SketchTab(self._sketch_to_layout, lambda: [(m.name, float(m.eff_thickness or 0)) for m in self.library.all()],
                                     material_of=lambda n: next((m for m in self.library.all() if m.name == n), None))
         self.stack.addWidget(self.sketch_tab)
-        self.stack.addWidget(split)
         from .cam_tab import CamTab
+        from .production_tab import ProductionTab
         self.cam_tab = CamTab(self._cam_context)
         self.cam_tab.machines_requested.connect(self.open_machines)
-        self.stack.addWidget(self.cam_tab)
+        self.prod_tab = ProductionTab(split, self.cam_tab)          # раздел «Производство» = раскрой + ЧПУ
+        self.stack.addWidget(self.prod_tab)
         self.stack.addWidget(self._placeholder("Постобработка и сборка",
                                                "Готовые программы под станок, проверка и сборка изделия.\n"
                                                "Раздел в разработке — пока здесь пусто."))
@@ -610,7 +611,7 @@ class MainWindow(QMainWindow):
         self.maintabs.setExpanding(False)
         self.maintabs.setDrawBase(False)
         self.maintabs.setFocusPolicy(Qt.NoFocus)
-        for name in ("Конструктор", "Чертежи", "Эскизы", "Раскладка", "ЧПУ", "Постобработка и сборка", "Упаковка", "Отчёт"):
+        for name in ("Конструктор", "Чертежи", "Эскизы", "Производство", "Постобработка и сборка", "Упаковка", "Отчёт"):
             self.maintabs.addTab(name)
         self.maintabs.setCurrentIndex(3)
         self.maintabs.currentChanged.connect(self._on_maintab)
@@ -764,7 +765,7 @@ class MainWindow(QMainWindow):
     def _cam_refresh_if_visible(self):
         """Вкладка ЧПУ открыта, а материал/вариант сменили сверху — подтянуть новые листы сразу."""
         try:
-            if self.maintabs.currentIndex() == 4:
+            if self.maintabs.currentIndex() == 3 and self.prod_tab.step() > 0:
                 self.cam_tab.refresh()
         except Exception:  # noqa: BLE001
             pass
@@ -2582,8 +2583,8 @@ class MainWindow(QMainWindow):
 
     def _on_maintab(self, i: int):
         self.stack.setCurrentIndex(i)
-        if i == 4:
-            self.cam_tab.refresh()
+        if i == 3:
+            self.prod_tab.activated()
 
     def _cam_context(self) -> dict:
         cm = getattr(self, "cur_mat", "")
@@ -2603,7 +2604,8 @@ class MainWindow(QMainWindow):
                 "diameter": (m.tool_diameter if m else 0.0), "sheets": sheets, "sheet_w": sw, "sheet_h": sh}
 
     def go_cnc(self):
-        self.maintabs.setCurrentIndex(4)
+        self.maintabs.setCurrentIndex(3)
+        self.prod_tab.set_step(1)
 
     def open_machines(self):
         from .machine_dialog import MachineDialog

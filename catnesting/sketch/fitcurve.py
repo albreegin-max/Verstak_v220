@@ -20,12 +20,13 @@ def _unit(v):
     return v / n if n > 1e-12 else v
 
 
-def _dedupe(P, closed):
+def _dedupe(P, closed, tol=0.008):
+    """Выбросить точки ближе tol друг к другу (булевы операции оставляют у стыков мелкую «пыль»)."""
     out = [P[0]]
     for p in P[1:]:
-        if float(np.hypot(*(p - out[-1]))) > 1e-7:
+        if float(np.hypot(*(p - out[-1]))) > tol:
             out.append(p)
-    if closed and len(out) > 1 and float(np.hypot(*(out[0] - out[-1]))) <= 1e-7:
+    while closed and len(out) > 2 and float(np.hypot(*(out[0] - out[-1]))) <= tol:
         out.pop()
     return np.array(out)
 
@@ -68,7 +69,7 @@ def _generate(P, u, t1, t2):
     if abs(det) > 1e-12:
         x1 = (X[0] * C[1, 1] - X[1] * C[0, 1]) / det
         x2 = (C[0, 0] * X[1] - C[1, 0] * X[0]) / det
-        if x1 > 1e-6 * seg and x2 > 1e-6 * seg:
+        if 1e-6 * seg < x1 < 1.3 * seg and 1e-6 * seg < x2 < 1.3 * seg:
             a1, a2 = x1, x2
     return np.array([p0, p0 + t1 * a1, p3 + t2 * a2, p3])
 
@@ -119,6 +120,26 @@ def _fit(P, t1, t2, err, out, depth=0):
     _fit(P[split:], -tc, t2, err, out, depth + 1)
 
 
+def _verify(pieces, P, closed, lim=0.08):
+    """Страховка: кривые не должны уходить от исходного контура дальше lim мм (иначе — оставить ломаную)."""
+    Q = np.vstack([P, P[:1]]) if closed else P
+    A, B = Q[:-1], Q[1:]
+    D = B - A
+    L2 = np.maximum((D * D).sum(1), 1e-18)
+    t = np.linspace(0.0, 1.0, 14)
+    for b, _ in pieces:
+        S = _bez(b, t)                                            # (14, 2)
+        if len(A) * len(S) > 6_000_000:
+            continue
+        rel = S[:, None, :] - A[None, :, :]                       # (14, n, 2)
+        u = np.clip((rel * D[None]).sum(2) / L2[None], 0.0, 1.0)
+        proj = A[None] + u[..., None] * D[None]
+        d = np.hypot(*(S[:, None, :] - proj).transpose(2, 0, 1)).min(1)
+        if float(d.max()) > lim:
+            return False
+    return True
+
+
 def _is_straight(b, tol):
     ch = b[3] - b[0]
     L = float(np.hypot(*ch))
@@ -128,13 +149,18 @@ def _is_straight(b, tol):
     return abs(float((b[1] - b[0]) @ nrm)) <= tol and abs(float((b[2] - b[0]) @ nrm)) <= tol
 
 
-def _end_tangent(P, at_start):
-    """Касательная на конце участка: по нескольким ближним точкам, чтобы не зависеть от шума."""
-    n = len(P)
-    k = min(3, n - 1)
-    if at_start:
-        return _unit(P[k] - P[0])
-    return _unit(P[n - 1 - k] - P[n - 1])
+def _end_tangent(P, at_start, reach=0.6):
+    """Касательная на конце участка — по точке, отстоящей по длине кривой на reach мм (или ~четверть участка),
+    чтобы не зависеть от мелких зигзагов у стыков."""
+    Q = P if at_start else P[::-1]
+    seg = np.hypot(*(Q[1:] - Q[:-1]).T)
+    total = float(seg.sum())
+    want = min(reach, max(total * 0.25, 1e-6))
+    acc = np.cumsum(seg)
+    k = int(np.searchsorted(acc, want)) + 1
+    k = min(max(k, 1), len(Q) - 1)
+    t = _unit(Q[k] - Q[0])
+    return t if at_start else t
 
 
 def _corners(P, closed):
@@ -194,6 +220,8 @@ def fit_polygon(pts, closed: bool, err: float = 0.02, straight_tol: float = 0.00
         for b in out:
             pieces.append((b, _is_straight(b, straight_tol)))
     if not any(not s for _, s in pieces):
+        return None
+    if not _verify(pieces, P, closed):
         return None
 
     nodes = [BNode(_t(pieces[0][0][0]))]

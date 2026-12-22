@@ -291,6 +291,9 @@ class CamPath:
     start_xy: tuple | None = None    # точка врезания, поставленная вручную на линии контура (координаты листа)
     enabled: bool = True             # выключенная траектория остаётся в списке, но не попадает в программу
     single_pass: bool = False        # резать в 1 проход на всю глубину (шаг по Z фрезы и чистовой проход не используются)
+    tabs: int = 0                    # перемычки на внешнем контуре: сколько штук (0 — без перемычек)
+    tab_w: float = 6.0               # длина перемычки, мм
+    tab_h: float = 3.0               # высота перемычки над низом плиты, мм
     allowance: float = 0.0           # припуск, мм: + оставляет материал (фреза дальше от готового контура), − снимает больше; для «вдоль вектора» не действует
 
     def __post_init__(self):
@@ -340,7 +343,8 @@ class CamPath:
                            last_pass=(0.0 if self.single_pass else (self.eff_last if self.op == "cut" else 0.0)),
                            first_pass=(0.0 if self.single_pass else self.eff_first),
                            clearance=clearance, home_z=home_z, arcs=arcs, climb=self.climb,
-                           ramp=self.plunge in ("ramp", "helix"), ramp_angle=t.ramp_angle, ramp_len=t.ramp_len)
+                           ramp=self.plunge in ("ramp", "helix"), ramp_angle=t.ramp_angle, ramp_len=t.ramp_len,
+                           tab_n=(self.tabs if self.op == "cut" and self.depth_value <= 0 else 0), tab_w=self.tab_w, tab_h=self.tab_h)
 
     def _orient(self, q, transform, ref):
         s = self.real_side
