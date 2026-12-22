@@ -124,10 +124,24 @@ def test_weld_overlap_and_group_with_hole():
     b = sk.add(rect_entity(30, 10, 80, 60))
     n, _, new = sk.weld({a.id, b.id})
     assert n == 1
-    # деталь с дырой (группа) → дыра исчезает
+    # деталь с дырой (группа) сохраняет свою дыру, как в Corel
     sk2 = Sketch()
     o = sk2.add(rect_entity(0, 0, 100, 100))
     h = sk2.add(rect_entity(30, 30, 60, 60))
     sk2.combine_objects({o.id, h.id})
     n, _, _ = sk2.weld({o.id})
-    assert n == 1 and len(sk2.entities) == 1
+    assert n == 2 and len(sk2.entities) == 2
+
+
+def test_weld_two_rings_keeps_holes_and_union_outline():
+    from catnesting.sketch.model import Sketch, Entity
+    sk = Sketch()
+    ids = []
+    for cx in (0.0, 50.0):
+        o = sk.add(Entity("circle", "0", [(cx, 0.0)], r=30.0))
+        h = sk.add(Entity("circle", "0", [(cx, 0.0)], r=20.0))
+        sk.combine_objects({o.id, h.id})
+        ids += [o.id, h.id]
+    n, _, new = sk.weld(set(ids))
+    assert n == 3                                 # общий внешний контур + две дыры
+    assert len({e.group for e in sk.entities}) == 1 and sk.entities[0].group != 0

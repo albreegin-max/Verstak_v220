@@ -66,3 +66,34 @@ def test_dxf_spline_imported_as_curve():
     raw = RawDrawing(path="x.dxf", paths=[Path([SplineSeg(3, ctrl, knots, None)], False, "0", 0)], unit_note="")
     sk = Sketch.from_raw(raw)
     assert len(sk.entities) == 1 and sk.entities[0].kind == "path"
+
+
+def _handles_ok(nodes):
+    for n in nodes:
+        for h in (n.a, n.b):
+            if h is not None:
+                assert np.hypot(h[0] - n.p[0], h[1] - n.p[1]) < 45        # без «хвостов» в сотни мм
+
+
+def test_booleans_have_no_spikes_and_keep_area():
+    from catnesting.sketch.boolean import combine, _region_area
+    for op in ("union", "diff", "inter"):
+        sk = Sketch()
+        a = sk.add(Entity("circle", "0", [(0.0, 0.0)], r=30.0))
+        b = sk.add(Entity("circle", "0", [(35.0, 10.0)], r=30.0))
+        ra, rb = sk._region(a), sk._region(b)
+        want = abs(_area(combine(op, ra, rb)))
+        sk.boolean(op, [a.id, b.id])
+        e = sk.entities[0]
+        assert e.kind == "path"
+        _handles_ok(e.bz)
+        got = abs(_area([e.outline(0.005)]))
+        assert abs(got - want) / want < 2e-3
+
+
+def _area(loops):
+    t = 0.0
+    for lp in loops:
+        a = np.asarray(lp, float)
+        t += 0.5 * float(np.sum(a[:, 0] * np.roll(a[:, 1], -1) - np.roll(a[:, 0], -1) * a[:, 1]))
+    return t
