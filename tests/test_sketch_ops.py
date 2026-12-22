@@ -103,3 +103,31 @@ def test_union_of_nested_objects_is_one_hollow_object():
     sk2.add(rect(30, 30, 80, 80))
     n2, _ = sk2.boolean("union", {e.id for e in sk2.entities})
     assert n2 == 1 and len(sk2.entities) == 1
+
+
+def test_weld_keeps_only_outer_contour():
+    from catnesting.sketch.model import Sketch, rect_entity
+    sk = Sketch()
+    a = sk.add(rect_entity(0, 0, 100, 100))
+    b = sk.add(rect_entity(20, 20, 40, 40))           # внутри
+    n, msg, new = sk.weld({a.id, b.id})
+    assert n == 1 and len(sk.entities) == 1
+    assert sk.entities[0].group == 0
+    bx = sk.entities[0].bbox()
+    assert abs(bx[2] - 100) < 1e-6 and abs(bx[3] - 100) < 1e-6
+
+
+def test_weld_overlap_and_group_with_hole():
+    from catnesting.sketch.model import Sketch, rect_entity
+    sk = Sketch()
+    a = sk.add(rect_entity(0, 0, 50, 50))
+    b = sk.add(rect_entity(30, 10, 80, 60))
+    n, _, new = sk.weld({a.id, b.id})
+    assert n == 1
+    # деталь с дырой (группа) → дыра исчезает
+    sk2 = Sketch()
+    o = sk2.add(rect_entity(0, 0, 100, 100))
+    h = sk2.add(rect_entity(30, 30, 60, 60))
+    sk2.combine_objects({o.id, h.id})
+    n, _, _ = sk2.weld({o.id})
+    assert n == 1 and len(sk2.entities) == 1
