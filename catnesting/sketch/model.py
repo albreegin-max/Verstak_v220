@@ -295,6 +295,9 @@ def op_layer_name(op: str, thickness: float = 16.0, diameter: float = 0.0, depth
 def layer_title(name: str) -> str:
     """Понятное описание слоя для списка."""
     op = parse_layer(name)
+    if op.tool:
+        kind = op.sub or op.kind
+        return f"{OP_NAMES.get(kind, kind)}: {op.tool}, глубина {op.depth:g}" + (f", припуск {op.allowance:g}" if op.allowance else "")
     if op.kind == "panel":
         return f"контур детали, толщина {op.thickness:g}"
     if op.kind == "drill":
@@ -304,11 +307,25 @@ def layer_title(name: str) -> str:
     return {"cut_outer": "внешний рез", "cut_inner": "внутренний рез", "engrave": "гравировка", "sheet": "лист"}.get(op.kind, "прочее")
 
 
+def tool_layer_name(kind: str, depth: float, allow: float, tool: str) -> str:
+    """Слой обработки, назначенной вектору фрезой: OP_CHAMFER_3_0_V-фреза 90. kind: pocket | chamfer | fillet | drill."""
+    g = lambda v: f"{v:g}"
+    t = "".join(ch for ch in tool if ch not in '<>/\\":;?*|,=`').strip() or "фреза"
+    return f"OP_{kind.upper()}_{g(round(depth, 3))}_{g(round(allow, 3))}_{t}"
+
+
+OP_COLORS = {"chamfer": "#5ade8c", "fillet": "#5ac8ff", "relief": "#ffd24a"}
+OP_NAMES = {"pocket": "паз / выборка", "chamfer": "фаска", "fillet": "радиус кромки", "drill": "отверстие", "relief": "рельеф"}
+
+
 LAYER_COLORS = {"panel": "#4fa3ff", "drill": "#e060e0", "pocket": "#ffb030", "cut_outer": "#4fa3ff", "cut_inner": "#60d080",
                 "engrave": "#c0c0c0", "sheet": "#808080", "other": "#d0d0d0"}
 
 
 def layer_color(name: str) -> str:
+    op = parse_layer(name)
+    if op.sub in OP_COLORS:
+        return OP_COLORS[op.sub]
     return LAYER_COLORS.get(parse_layer(name).kind, "#d0d0d0")
 
 
@@ -324,6 +341,23 @@ class Sketch:
         self._undo: list = []
         self._redo: list = []
         self.path = ""
+
+    def apply_op(self, ids, kind: str, depth: float, allow: float, tool: str) -> int:
+        """Назначить выбранным замкнутым векторам обработку фрезой: вектор переносится на слой OP_… (сам вектор остаётся, его можно скрыть)."""
+        name = tool_layer_name(kind, depth, allow, tool)
+        sel = [e for e in self.entities if e.id in set(ids)]
+        if not sel:
+            return 0
+        self.snapshot()
+        self.ensure_layer(name)
+        for e in sel:
+            e.layer = name
+        return len(sel)
+
+    def region_loops(self, ids) -> list:
+        """Контуры выбранных замкнутых объектов как область (внешние + дыры) для карты высот."""
+        ents = [e for e in self.entities if e.id in set(ids) and e.is_closed()]
+        return self._group_region(ents) if ents else []
 
     # ------------------------------------------------------------ слои
     def ensure_layer(self, name: str) -> Layer:
@@ -547,6 +581,36 @@ class Sketch:
             res.append(lp if depth % 2 == 0 else lp[::-1].copy())
         return res
 
+    def boundary_at(self, x: float, y: float, layer: str = "") -> tuple[int, str, set]:
+        """«Создать контур» как в CorelDRAW: по точке внутри пересечения замкнутых объектов строит новый контур этой области
+        (пересечение всех, внутри которых точка, минус все, где её нет). Исходные объекты не меняются."""
+        from .boolean import combine, drop_slivers, points_in_region
+        regs, seen = [], set()
+        for e in self.entities:
+            if e.id in seen or not e.is_closed() or e.hidden:
+                continue
+            grp = [g for g in self.entities if g.id in self.group_ids({e.id})]
+            seen |= {g.id for g in grp}
+            r = self._group_region(grp)
+            if r:
+                regs.append((r, grp[0].layer))
+        pt = np.array([[x, y]], float)
+        ins = [(r, l) for r, l in regs if bool(points_in_region(pt, r)[0])]
+        if not ins:
+            return 0, "В этой точке нет замкнутой области. Кликните внутри пересечения замкнутых контуров.", set()
+        face = ins[0][0]
+        for r, _l in ins[1:]:
+            face = combine("inter", face, r)
+        for r, _l in regs:
+            if all(r is not q for q, _ in ins) and face:
+                face = combine("diff", face, r)
+        face = drop_slivers(face)
+        if not face:
+            return 0, "Область получилась пустой.", set()
+        self.snapshot()
+        ids = set(self._place_region(face, layer or ins[0][1]))
+        return len(ids), "Контур области создан (исходные объекты остались).", ids
+
     def boolean_pair(self, op: str, first_ids, second_ids):
         """Первый («инструмент») остаётся на месте, второй заменяется результатом:
         diff — из второго вычесть первый; union — второй становится суммой; inter — общей частью.
@@ -557,11 +621,14 @@ class Sketch:
         A, B = self._group_region(fe), self._group_region(se)
         if not A or not B:
             return 0, "Нужны два замкнутых контура (разомкнутые — «Склеить концы»).", set()
+        from .boolean import drop_slivers, snap_to
+        B = snap_to(B, A)                                            # почти совпадающие края «прилипают» — без остатков
         if op == "union":
             from .boolean import union_hollow
             acc = union_hollow(B, A)
         else:
             acc = combine(op, B, A)
+        acc = drop_slivers(acc)
         if not acc:
             return 0, {"diff": "Результат пуст: второй объект целиком внутри первого — вырезать нечего.",
                        "inter": "Объекты не пересекаются."}.get(op, "Результат пуст."), set()
@@ -583,12 +650,15 @@ class Sketch:
             return 0, "Нужно минимум два замкнутых контура (разомкнутые — «Склеить концы»)."
         regs = [self._region(e) for e in shut]
         acc = regs[0]
+        from .boolean import drop_slivers, snap_to
         for r in regs[1:]:
+            r = snap_to(r, acc)
             if op == "union":
                 from .boolean import union_hollow
                 acc = union_hollow(acc, r)
             else:
                 acc = combine(op, acc, r)
+            acc = drop_slivers(acc)
             if not acc and op != "inter":
                 break
         if not acc:                                                    # ничего не получилось — исходные контуры НЕ трогаем

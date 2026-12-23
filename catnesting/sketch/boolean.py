@@ -215,3 +215,61 @@ def union_hollow(A: list, B: list) -> list:
         if abs(ai - aa) <= tol and ab > aa + tol:           # A внутри B
             return [np.asarray(x, float) for x in B] + [np.asarray(x, float)[::-1].copy() for x in A]
     return combine("union", A, B)
+
+
+SNAP_TOL = 0.3          # мм: вершины, лежащие ближе этого к чужому контуру, считаются «хотели совпасть»
+
+
+def snap_to(B: list, A: list, tol: float = SNAP_TOL) -> list:
+    """Подтягивает вершины контуров B к контурам A (сначала к вершинам, потом к рёбрам), если они ближе tol.
+    Так вычитание/объединение почти одинаковых по размеру деталей не оставляет «остатков» шириной в сотые доли мм."""
+    from scipy.spatial import cKDTree
+    A = [np.asarray(l, float) for l in A if len(l) >= 2]
+    if not A or tol <= 0:
+        return [np.asarray(l, float).copy() for l in B]
+    av = np.vstack(A)
+    tree = cKDTree(av)
+    a0 = np.vstack([l for l in A])
+    a1 = np.vstack([np.roll(l, -1, axis=0) for l in A])
+    ab = a1 - a0
+    L2 = np.maximum((ab ** 2).sum(1), 1e-12)
+    out = []
+    for lp in B:
+        P = np.asarray(lp, float).copy()
+        d, idx = tree.query(P)
+        near_v = d <= tol
+        P[near_v] = av[idx[near_v]]
+        rest = np.where(~near_v)[0]
+        for s in range(0, len(rest), 400):
+            ii = rest[s:s + 400]
+            Q = P[ii][:, None, :]
+            t = np.clip(((Q - a0[None]) * ab[None]).sum(2) / L2[None], 0, 1)
+            proj = a0[None] + t[..., None] * ab[None]
+            dd = np.hypot(*(proj - Q).transpose(2, 0, 1))
+            j = dd.argmin(1)
+            ok = dd[np.arange(len(ii)), j] <= tol
+            P[ii[ok]] = proj[np.arange(len(ii)), j][ok]
+        # убрать подряд идущие совпавшие вершины
+        keep = [0]
+        for k in range(1, len(P)):
+            if float(np.hypot(*(P[k] - P[keep[-1]]))) > 1e-9:
+                keep.append(k)
+        if len(keep) > 1 and float(np.hypot(*(P[keep[-1]] - P[keep[0]]))) <= 1e-9:
+            keep.pop()
+        out.append(P[keep])
+    return out
+
+
+def drop_slivers(loops: list, tol: float = SNAP_TOL) -> list:
+    """Выбрасывает контуры-«волоски»: средняя ширина (2·площадь/периметр) меньше половины tol."""
+    res = []
+    for lp in loops:
+        P = np.asarray(lp, float)
+        if len(P) < 3:
+            continue
+        a = abs(0.5 * float(np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1])))
+        per = float(np.hypot(*(np.roll(P, -1, axis=0) - P).T).sum())
+        if per < 1e-9 or 2 * a / per < tol * 0.5 or a < 0.02:
+            continue
+        res.append(lp)
+    return res
