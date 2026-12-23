@@ -903,6 +903,15 @@ class AutoRulesDialog(QDialog):
         tabs.addRow("Длина перемычки", self.tab_w)
         tabs.addRow("Высота перемычки", self.tab_h)
         lay.addLayout(tabs)
+        self.cb_order = QComboBox()
+        self.cb_order.addItem("К самой большой детали: дальние первыми, врезание со стороны цели", "anchor")
+        self.cb_order.addItem("От малых деталей к большим", "small")
+        self.cb_order.setCurrentIndex(max(self.cb_order.findData(getattr(rules, "outer_order", "anchor")), 0))
+        self.cb_order.setToolTip("Крупная деталь режется последней: отрезанные детали не сползают, пока их держит остальной лист. "
+                                 "Если детали примерно одинаковые — всё режется в сторону самой большой пустой области листа.")
+        orow = QFormLayout()
+        orow.addRow("Порядок внешних контуров", self.cb_order)
+        lay.addLayout(orow)
         self.climb = QCheckBox("Попутное фрезерование")
         self.climb.setChecked(rules.climb)
         self.replace = QCheckBox("Заменять траектории, которые уже есть у контуров")
@@ -923,7 +932,7 @@ class AutoRulesDialog(QDialog):
             d["do_" + key] = on.isChecked()
             d[key + "_tool"] = int(cb.currentData() or 0)
         d.update(tabs=self.tabs.value(), tab_w=self.tab_w.value(), tab_h=self.tab_h.value(), climb=self.climb.isChecked(),
-                 replace=self.replace.isChecked(), all_sheets=self.all_sheets.isChecked())
+                 replace=self.replace.isChecked(), all_sheets=self.all_sheets.isChecked(), outer_order=self.cb_order.currentData() or "anchor")
         return AutoRules.from_dict(d)
 
 
@@ -1779,10 +1788,12 @@ class MachinePage(QWidget):
     def _selection(self, ids: list):
         n_out = sum(1 for i in ids if self.view.loops[i].kind == "outer")
         self._sync_tree_to_loops(ids)
+        n_back = sum(1 for i in ids if getattr(self.view.loops[i], "back", False))
         self.lb_sel.setText(f"Выбрано контуров: {len(ids)} (внешних {n_out}, прочих {len(ids) - n_out}). "
-                            "Выберите фрезу в списке и нажмите «Создать траектории».")
+                            "Выберите фрезу в списке и нажмите «Создать траектории»."
+                            + (f"\n⚠ С обратной стороны: {n_back} (пурпурный пунктир) — режется на перевёрнутой детали." if n_back else ""))
 
-    OPNAME = {"cut": "Рез", "pocket": "Выборка", "drill": "Сверление", "engrave": "Гравировка"}
+    OPNAME = {"cut": "Рез", "pocket": "Выборка", "drill": "Сверление", "engrave": "Гравировка", "relief": "Рельеф"}
 
     @classmethod
     def path_label(cls, k: int, p) -> str:
@@ -2012,7 +2023,7 @@ class MachinePage(QWidget):
                 o = m.table_geometry(*self._dims(i))[1] if m else (0.0, 0.0)
             except Exception:  # noqa: BLE001
                 o = (0.0, 0.0)
-            steps, skipped = plan(loops, rules, self.tools, th, mach, have, o)
+            steps, skipped = plan(loops, rules, self.tools, th, mach, have, o, self._dims(i))
             new = build_paths(steps, rules, th)
             if rules.replace and new:
                 ids = {p.loop.id for p in new}
@@ -2030,6 +2041,10 @@ class MachinePage(QWidget):
                 last_summary = summary(steps, skipped)
         self._refresh_view()
         msg = f"Автоматически создано траекторий: {total}."
+        n_back = sum(1 for l, why in skipped_all if getattr(l, "back", False))
+        if n_back:
+            msg += f"\n⚠ Пропущено обработок с обратной стороны: {n_back} (подсвечены на листе пурпурным)."
+            skipped_all = [(l, w) for l, w in skipped_all if not getattr(l, "back", False)]
         if len(sheets) == 1:
             msg += "\n" + last_summary
         elif lines:
@@ -2038,6 +2053,8 @@ class MachinePage(QWidget):
         if skipped_all:
             det = "\n".join(f"• {l.name or 'контур'} ({l.layer}): {why}" for l, why in skipped_all[:12])
             QMessageBox.warning(self, "Автоматический режим", f"{msg}\n\nНе создано для {len(skipped_all)} контуров:\n{det}" + ("\n…" if len(skipped_all) > 12 else ""))
+        elif n_back:
+            QMessageBox.warning(self, "Автоматический режим", msg)
         elif total == 0:
             QMessageBox.information(self, "Автоматический режим", "Новых траекторий нет: у всех контуров они уже созданы (включите «Заменять…» в правилах) или операции выключены.")
 
@@ -2098,7 +2115,33 @@ class MachinePage(QWidget):
             o = m.table_geometry(*self._dims(i))[1] if m else (0.0, 0.0)
         except Exception:
             o = (0.0, 0.0)
-        order = [l.id for l in order_loops([loops[k] for k in ids], mk.get("order", "default"), o)]
+        entries: dict = {}
+        if mk.get("order") == "anchor":                               # «к самой большой»: порядок и точки врезания по всему листу
+            from ..cam.cutorder import plan_for_loops
+            _po, entries, _pm = plan_for_loops(list(loops.values()), self._dims(i))
+            pos = {k: n for n, k in enumerate(_po)}
+            ppos = {loops[k].part: n for k, n in pos.items() if k in loops}           # место детали в порядке реза
+            rank = {"drill": 0, "pocket": 1, "inner": 2, "outer": 3}
+            order = [l.id for l in sorted((loops[k] for k in ids), key=lambda l: (ppos.get(l.part, 1e9), rank.get(l.kind, 3), l.id))]
+        else:
+            order = [l.id for l in order_loops([loops[k] for k in ids], mk.get("order", "default"), o)]
+        backs = [k for k in order if getattr(loops[k], "back", False)]
+        if backs:                                                  # пазы с обратной стороны: предупредить, дать выбор
+            bx = QMessageBox(self)
+            bx.setIcon(QMessageBox.Warning)
+            bx.setWindowTitle("Обратная сторона")
+            bx.setText(f"Среди выбранных контуров обработок с ОБРАТНОЙ стороны: {len(backs)} (слой B_…).\n"
+                       "Их надо резать на перевёрнутой детали. Создать траектории для них?")
+            b_all = bx.addButton("Создать для всех", QMessageBox.AcceptRole)
+            b_skip = bx.addButton("Только лицевая сторона", QMessageBox.ActionRole)
+            bx.addButton("Отмена", QMessageBox.RejectRole)
+            bx.exec()
+            if bx.clickedButton() is b_skip:
+                order = [k for k in order if k not in backs]
+                if not order:
+                    return
+            elif bx.clickedButton() is not b_all:
+                return
         dup = 0
         replaced = 0
         replace = False
@@ -2125,6 +2168,8 @@ class MachinePage(QWidget):
             p = default_path(loops[k], tool, th, climb=cl, op=mk["op"], side=mk["side"], depth=mk["depth"], allowance=mk.get("allowance", 0.0), single_pass=bool(mk.get("single")),
                              last_pass=mk.get("last", -1.0))
             p.first_pass = mk.get("first", -1.0)
+            if loops[k].id in entries and loops[k].kind == "outer":
+                p.start_xy = (float(entries[loops[k].id][0]), float(entries[loops[k].id][1]))
             if p.contour() is None:
                 skipped += 1
                 _pp = np.vstack([loops[k].pts, loops[k].pts[:1]])

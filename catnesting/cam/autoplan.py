@@ -25,6 +25,7 @@ class AutoRules:
     do_pocket: bool = True
     do_inner: bool = True
     do_outer: bool = True
+    outer_order: str = "anchor"  # anchor — «к самой большой детали» (дальние первыми, врезание со стороны цели); small — от малых к большим
     tabs: int = 4                # перемычек на внешний контур (0 — без перемычек)
     tab_w: float = 6.0
     tab_h: float = 3.0
@@ -50,6 +51,9 @@ class Step:
     side: str = "auto"
     tabs: int = 0
     note: str = ""
+    start_xy: tuple | None = None  # точка врезания (порядок «к самой большой»)
+    depth: float = 0.0           # заданная глубина (обработки из эскиза)
+    allow: float = 0.0           # припуск
 
 
 def _work_tools(tools: list[Tool], machine: str = "") -> list[Tool]:
@@ -60,6 +64,21 @@ def _work_tools(tools: list[Tool], machine: str = "") -> list[Tool]:
 
 def _by_number(tools: list[Tool], n: int) -> Tool | None:
     return next((t for t in tools if n and t.number == n), None)
+
+
+def _named_tool(tools: list[Tool], name: str, machine: str = "") -> Tool | None:
+    """Фреза из библиотеки по имени (для обработок, назначенных в эскизе): сначала своего станка, потом любая."""
+    c = [t for t in tools if t.name == name]
+    return next((t for t in c if t.machine == machine), None) or next((t for t in c if not t.machine), None) or (c[0] if c else None)
+
+
+def _edge_side(l: Loop, loops: list[Loop]) -> str:
+    """Для фаски/радиуса профильной фрезой: контур, ограничивающий деталь, — снаружи; контур внутри детали (отверстие) — изнутри."""
+    outers = [o for o in loops if o.part == l.part and o.kind == "outer"]
+    if not outers or l.kind == "outer":
+        return "out"
+    big = max(o.area for o in outers)
+    return "out" if l.area >= 0.97 * big else "in"
 
 
 def _circularity(l: Loop) -> float:
@@ -100,7 +119,7 @@ def _pick_fitting(l: Loop, preferred: Tool | None, work: list[Tool], op: str, th
 
 
 def plan(loops: list[Loop], rules: AutoRules, tools: list[Tool], thickness: float, machine: str = "",
-         have: set | None = None, start=(0.0, 0.0)) -> tuple[list[Step], list[tuple[Loop, str]]]:
+         have: set | None = None, start=(0.0, 0.0), sheet=None) -> tuple[list[Step], list[tuple[Loop, str]]]:
     """-> (шаги в порядке обработки, пропущенные контуры с причиной)."""
     have = have or set()
     work = _work_tools(tools, machine)
@@ -112,6 +131,25 @@ def plan(loops: list[Loop], rules: AutoRules, tools: list[Tool], thickness: floa
     skipped: list[tuple[Loop, str]] = []
     for l in loops:
         if l.id in have and not rules.replace:
+            continue
+        if getattr(l, "back", False):
+            skipped.append((l, "обратная сторона — считается вручную"))
+            continue
+        if l.op_tool:                                            # обработка назначена в эскизе конкретной фрезой
+            t = _named_tool(tools, l.op_tool, machine)
+            if t is None:
+                skipped.append((l, f"фреза «{l.op_tool}» не найдена в библиотеке"))
+                continue
+            if l.sub == "chamfer":
+                steps.append(Step(l, t, "cut", "pocket", side="on", depth=l.depth, note=f"фаска, {t.name}"))
+            elif l.sub == "fillet":
+                steps.append(Step(l, t, "cut", "pocket", side=_edge_side(l, loops), depth=l.depth, note=f"радиус, {t.name}"))
+            elif l.sub == "relief":
+                steps.append(Step(l, t, "relief", "pocket", depth=l.depth, allow=l.allowance, note=f"рельеф, {t.name}"))
+            elif l.kind == "drill":
+                steps.append(Step(l, t, "drill", "drill", depth=l.depth, note=f"{t.name}"))
+            else:
+                steps.append(Step(l, t, "pocket", "pocket", depth=l.depth, allow=l.allowance, note=f"{t.name}"))
             continue
         st = stage_of(l)
         if st == "outer":
@@ -157,16 +195,26 @@ def plan(loops: list[Loop], rules: AutoRules, tools: list[Tool], thickness: floa
             skipped.append((l, f"внутренний контур (≈{l.size:.1f} мм): фреза не помещается"))
             continue
         steps.append(Step(l, t, "cut", "inner", side="in", note=f"Ø{t.diameter:g}"))
-    return _ordered(steps, start), skipped
+    return _ordered(steps, start, loops if rules.outer_order == "anchor" else None, sheet), skipped
 
 
-def _ordered(steps: list[Step], start) -> list[Step]:
+def _ordered(steps: list[Step], start, anchor_loops=None, sheet=None) -> list[Step]:
     out: list[Step] = []
+    cut_order, entries = None, {}
+    if anchor_loops is not None:
+        from .cutorder import plan_for_loops
+        cut_order, entries, _m = plan_for_loops(anchor_loops, sheet)
     for st in STAGES:
         grp = [s for s in steps if s.stage == st]
         if not grp:
             continue
         by_loop = {s.loop.id: s for s in grp}
+        if st == "outer" and cut_order:
+            pos = {k: n for n, k in enumerate(cut_order)}
+            for s in sorted(grp, key=lambda s: pos.get(s.loop.id, len(pos))):
+                s.start_xy = entries.get(s.loop.id)
+                out.append(s)
+            continue
         mode = "small" if st == "outer" else "opt"
         for l in order_loops([s.loop for s in grp], mode, start):
             out.append(by_loop[l.id])
@@ -186,7 +234,9 @@ def _ordered(steps: list[Step], start) -> list[Step]:
 def build_paths(steps: list[Step], rules: AutoRules, thickness: float) -> list[CamPath]:
     out = []
     for s in steps:
-        p = default_path(s.loop, s.tool, thickness, climb=rules.climb, op=s.op, side=s.side)
+        p = default_path(s.loop, s.tool, thickness, climb=rules.climb, op=s.op, side=s.side, depth=s.depth, allowance=s.allow)
+        if s.start_xy is not None:
+            p.start_xy = (float(s.start_xy[0]), float(s.start_xy[1]))
         if s.stage == "outer" and s.tabs > 0:
             p.tabs, p.tab_w, p.tab_h = s.tabs, rules.tab_w, rules.tab_h
         out.append(p)

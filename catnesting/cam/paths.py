@@ -35,6 +35,12 @@ class Loop:
     depth: float = 0.0        # глубина из имени слоя (0 — не задана / насквозь)
     diameter: float = 0.0     # диаметр отверстия (из слоя или по контуру)
     part: int = -1            # номер детали на листе (для выбора «вся деталь»)
+    sub: str = ""             # chamfer | fillet — обработка кромки профильной фрезой (слой OP_…)
+    op_tool: str = ""         # фреза из библиотеки, назначенная в эскизе (слой OP_…)
+    allowance: float = 0.0    # припуск из слоя OP_…
+    relief: str = ""          # id карты высот рельефа (слой OP_RELIEF_…@id)
+    mat: tuple | None = None  # матрица деталь → лист (6 чисел), нужна рельефу
+    back: bool = False        # обработка с обратной стороны (слой B_…): подсвечивается, в авто-режиме пропускается
 
     @property
     def area(self) -> float:
@@ -87,11 +93,13 @@ def extract_loops(sheet, sheet_index: int, flat_tol: float = 0.02) -> list[Loop]
                 continue
             op = parse_layer(layer)
             kind = "drill" if op.kind == "drill" else "pocket"
-            out.append(Loop(len(out), sheet_index, kind, pts, nm, layer, op.depth, op.diameter, k))
+            out.append(Loop(len(out), sheet_index, kind, pts, nm, layer, op.depth, op.diameter, k, sub=op.sub,
+                            op_tool=op.tool, allowance=op.allowance, relief=op.relief, mat=tuple(float(v) for v in np.asarray(p.matrix, float)[:2].ravel()),
+                            back=op.back))
     return out
 
 
-ORDERS = {"default": "Как есть: сначала отверстия, затем контуры сверху вниз",
+ORDERS = {"anchor": "К самой большой детали (дальние первыми, врезание со стороны цели)", "default": "Как есть: сначала отверстия, затем контуры сверху вниз",
           "bt": "Снизу вверх", "tb": "Сверху вниз", "lr": "Слева направо", "rl": "Справа налево",
           "opt": "Оптимально (короче холостой ход)", "small": "От малого к большему (по габариту)",
           "large": "От большого к малому (по габариту)"}
@@ -246,7 +254,7 @@ def sheet_signature(sheet) -> str:
     return "|".join(parts)
 
 
-OPS = {"cut": "Вдоль линии", "pocket": "Выборка (площадь)", "drill": "Сверление", "engrave": "Гравировка (V-фреза)"}
+OPS = {"cut": "Вдоль линии", "pocket": "Выборка (площадь)", "drill": "Сверление", "engrave": "Гравировка (V-фреза)", "relief": "Гравировка рельефа"}
 
 
 def _insert_start(q: np.ndarray, pt) -> np.ndarray:
@@ -321,7 +329,7 @@ class CamPath:
 
     @property
     def real_side(self) -> str:
-        if self.op in ("pocket", "drill", "engrave"):
+        if self.op in ("pocket", "drill", "engrave", "relief"):
             return "in"
         if self.side != "auto":
             return self.side
@@ -406,6 +414,8 @@ class CamPath:
             outs = [q for q, _z in self._engrave_rings()]
             if not outs:
                 return []
+        elif self.op == "relief":
+            outs = [pts]                                         # контур области рельефа (для показа и проверок)
         elif self.op == "pocket" or (self.op == "drill" and self.depth_value > 0):      # глухое отверстие больше фрезы — выбирается целиком, без «пробки»
             q = offset_loop(pts, -r)
             outs = []
@@ -639,6 +649,26 @@ def drill_moves(p: CamPath, cs: CamSettings, center) -> list[Move]:
     return mv
 
 
+def relief_program_moves(p: CamPath, cs: CamSettings, tf, warns: list) -> list:
+    """Гравировка рельефа: карта высот → растровые проходы; координаты — через матрицу детали на листе и станок."""
+    import os
+    from .heightmap import Heightmap, relief_path
+    from .relief_path import relief_moves
+    fp = relief_path(p.loop.relief)
+    if not p.loop.relief or not os.path.isfile(fp):
+        warns.append(f"«{p.name}»: карта высот рельефа «{p.loop.relief}» не найдена ({fp}) — траектория пропущена.")
+        return []
+    hm = Heightmap.load(fp)
+    m = np.asarray(p.loop.mat if p.loop.mat else (1, 0, 0, 0, 1, 0), float).reshape(2, 3)
+
+    def xf(x, y):
+        X, Y = m[0, 0] * x + m[0, 1] * y + m[0, 2], m[1, 0] * x + m[1, 1] * y + m[1, 2]
+        return tf(X, Y) if tf else (X, Y)
+    if hm.max_depth + p.allowance > p.thickness - 0.05:
+        warns.append(f"«{p.name}»: рельеф глубже толщины плиты ({hm.max_depth:g} мм при {p.thickness:g}) — проверьте глубину.")
+    return relief_moves(hm, p.tool, cs, allowance=p.allowance, xf=xf)
+
+
 def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, sheet_h: float, machine=None,
                   home_z: float = 50.0, clearance: float = 5.0):
     """Программа по списку траекторий в заданном порядке. Смена инструмента — при смене фрезы. -> (текст, предупреждения)."""
@@ -660,6 +690,10 @@ def paths_program(paths: list[CamPath], post: Post, name: str, sheet_w: float, s
         if p.op == "drill" and p.center_drill:
             c = p.loop.center
             moves = drill_moves(p, cs, tf(*c) if tf else c)
+        elif p.op == "relief":
+            moves = relief_program_moves(p, cs, tf, warns)
+            if not moves:
+                continue
         else:
             cl = p.contours(tf)
             if not cl:
@@ -735,7 +769,7 @@ SORTS = {
 def _rank(p) -> int:
     if p.op == "drill":
         return 0
-    if p.op in ("pocket", "engrave"):
+    if p.op in ("pocket", "engrave", "relief"):
         return 1
     return 3 if p.real_side == "out" else 2
 

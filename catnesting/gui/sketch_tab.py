@@ -291,6 +291,8 @@ class SketchView(QGraphicsView):
             self.sc.addItem(it)
             if lay is None or not lay.locked:
                 self._snaps += e.snap_points()
+                if e.is_closed():
+                    self._snaps += self._box9(e.bbox())            # габаритные точки: углы, середины сторон, центр
         self._draw_measure()
         self._draw_axes()
         self._draw_handles()
@@ -583,6 +585,18 @@ class SketchView(QGraphicsView):
         name = {"union": "объединить", "diff": "вырезать", "inter": "оставить общую часть"}[op]
         self.status.emit(f"Кликните ПЕРВЫЙ объект (инструмент: он остаётся), затем ВТОРОЙ — он изменится ({name}). Esc — отмена.")
 
+    def start_boundary(self):
+        self.set_sel(set())
+        self.set_tool("boundary")
+        self.status.emit("Создать контур: кликните внутрь области, образованной пересечением замкнутых контуров. Esc — выход.")
+
+    def _boundary_click(self, sp):
+        n, msg, new = self.sk.boundary_at(sp.x(), sp.y(), "")
+        self.status.emit(msg)
+        if n:
+            self.rebuild()
+            self.set_sel(new)
+
     def _bool_click(self, sp):
         e = self._hit(sp.x(), sp.y())
         if e is None:
@@ -672,10 +686,12 @@ class SketchView(QGraphicsView):
         self.viewport().update()
 
     # ------------------------------------------------------------------ точки и привязки
+    SNAP_PX = 22.0            # радиус привязки в пикселях экрана (в мм он растёт при отдалении)
+
     def _snap(self, sp: QPointF, ortho: bool = False, ctrl: bool = False):
         """Привязка: обычно к узлам/центрам и сетке; с Ctrl — ещё к серединам сегментов, пересечениям и точкам на самих линиях."""
         x, y = sp.x(), sp.y()
-        tol = 10.0 / max(self._scale, 1e-9)
+        tol = self.SNAP_PX / max(self._scale, 1e-9)
         best, bd = None, tol
         note = ""
         for sx, sy in self._snaps:
@@ -698,7 +714,7 @@ class SketchView(QGraphicsView):
         pt = best or (x, y)
         if note == "":                                                    # не привязались к узлу — пробуем вспомогательные линии
             gx, gy = pt
-            gtol = 8.0 / max(self._scale, 1e-9)
+            gtol = self.SNAP_PX * 0.7 / max(self._scale, 1e-9)
             for g in self.guides:                                         # к вспомогательным линиям: по координате или вдоль наклонной
                 if g[0] == "v" and abs(x - g[1]) < gtol:
                     gx, note = g[1], "вспомогательная"
@@ -972,6 +988,9 @@ class SketchView(QGraphicsView):
         if self.tool.startswith("bool_"):
             self._bool_click(sp)
             return
+        if self.tool == "boundary":
+            self._boundary_click(sp)
+            return
         self.commit_point(self._snap(sp, bool(ev.modifiers() & Qt.ShiftModifier), bool(ev.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier))))
         self._update_ghost()
 
@@ -1154,7 +1173,7 @@ class SketchView(QGraphicsView):
                 dy = 0.0
             else:
                 dx = 0.0
-        tol = 10.0 / max(self._scale, 1e-9)
+        tol = self.SNAP_PX / max(self._scale, 1e-9)
         moving = []
         for e in mv["orig"].values():
             moving += e.snap_points()
@@ -1288,7 +1307,7 @@ class SketchView(QGraphicsView):
                     self.ne.context_menu(ev.globalPosition().toPoint(), self.mapToScene(ev.position().toPoint()))
                 elif self.tool == "poly" and len(self.pts) >= 2:
                     self.finish_poly(False)
-                elif self.tool == "pickline" or self.tool.startswith("bool_"):
+                elif self.tool == "pickline" or self.tool.startswith("bool_") or self.tool == "boundary":
                     self._leave_pick()
                 else:
                     self.cancel()
@@ -1461,7 +1480,7 @@ class SketchView(QGraphicsView):
         if self.tool == "node" and self.ne.key(ev):
             return
         if k == Qt.Key_Escape:
-            if self.tool == "pickline" or self.tool.startswith("bool_"):
+            if self.tool == "pickline" or self.tool.startswith("bool_") or self.tool == "boundary":
                 self._leave_pick()
                 return
             self.guide_sel = -1
@@ -1611,6 +1630,103 @@ class LayerDialog(QDialog):
         self.dia.setEnabled(k == "drill")
         self.depth.setEnabled(k in ("drill", "pocket"))
         self.preview.setText(f"<b>{self.name()}</b>")
+
+
+class ToolOpDialog(QDialog):
+    """Обработка фрезой из библиотеки: паз/выборка, фаска (V-фреза), радиус кромки (галтельная), отверстие.
+    Выбранным векторам назначается слой OP_… — он доходит до раскроя и ЧПУ; сам вектор остаётся, его можно скрыть."""
+
+    KINDS = (("pocket", "Паз / выборка"), ("chamfer", "Фаска (V-фреза)"), ("fillet", "Радиус кромки (галтельная)"), ("drill", "Отверстие / сверление"))
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from ..cam.tools import load_tools
+        self.setWindowTitle("Обработка фрезой")
+        self.tools = load_tools()
+        lay = QFormLayout(self)
+        self.cb_tool = QComboBox()
+        for t in self.tools:
+            self.cb_tool.addItem(f"{t.name}  Ø{t.diameter:g}", t)
+        self.cb_kind = QComboBox()
+        for k, v in self.KINDS:
+            self.cb_kind.addItem(v, k)
+        self.sp_size = self._spin(3.0, "мм")
+        self.sp_depth = self._spin(8.0, "мм")
+        self.sp_allow = self._spin(0.0, "мм")
+        self.lb_info = QLabel()
+        self.lb_info.setWordWrap(True)
+        lay.addRow("Фреза", self.cb_tool)
+        lay.addRow("Что делаем", self.cb_kind)
+        self.row_size = ("Размер фаски по поверхности", self.sp_size)
+        lay.addRow(*self.row_size)
+        lay.addRow("Глубина", self.sp_depth)
+        lay.addRow("Припуск (+ оставить)", self.sp_allow)
+        lay.addRow(self.lb_info)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addRow(bb)
+        self.lay = lay
+        self.cb_tool.currentIndexChanged.connect(self._auto_kind)
+        self.cb_kind.currentIndexChanged.connect(self._upd)
+        self.sp_size.valueChanged.connect(self._upd)
+        self._auto_kind()
+        if not self.tools:
+            self.lb_info.setText("В библиотеке нет фрез: добавьте их в «Производство → Траектории».")
+
+    @staticmethod
+    def _spin(v, suf):
+        s = QDoubleSpinBox()
+        s.setRange(0, 500)
+        s.setDecimals(2)
+        s.setSingleStep(0.5)
+        s.setSuffix(" " + suf)
+        s.setValue(v)
+        return s
+
+    def tool(self):
+        return self.cb_tool.currentData()
+
+    def kind(self) -> str:
+        return self.cb_kind.currentData()
+
+    def _auto_kind(self, *_):
+        t = self.tool()
+        k = {"v_bit": "chamfer", "roundover": "fillet"}.get(getattr(t, "kind", ""), "pocket")
+        self.cb_kind.setCurrentIndex(next(i for i, (kk, _n) in enumerate(self.KINDS) if kk == k))
+        self._upd()
+
+    def depth(self) -> float:
+        """Глубина реза: фаска — из размера по поверхности и угла фрезы; радиус — радиус фрезы; остальное — введённая."""
+        t, k = self.tool(), self.kind()
+        if t is None:
+            return self.sp_depth.value()
+        if k == "chamfer":
+            import math
+            tn = math.tan(math.radians(min(max(t.angle, 1.0), 179.0)) / 2.0)
+            return max(0.1, (self.sp_size.value() - t.tip_w / 2.0) / tn)
+        if k == "fillet":
+            return max(0.1, t.arc_r)
+        return self.sp_depth.value()
+
+    def _upd(self, *_):
+        k, t = self.kind(), self.tool()
+        self.sp_size.setEnabled(k == "chamfer")
+        self.sp_depth.setEnabled(k in ("pocket", "drill"))
+        self.sp_allow.setEnabled(k == "pocket")
+        msg = ""
+        if t is not None:
+            if k == "chamfer":
+                msg = f"Глубина реза: {self.depth():.2f} мм (угол фрезы {t.angle:g}°)."
+                if t.kind != "v_bit":
+                    msg += " ⚠ Для фаски нужна V-образная фреза."
+            elif k == "fillet":
+                msg = f"Глубина реза = радиус фрезы: {self.depth():.2f} мм."
+                if t.kind not in ("roundover", "ball", "custom"):
+                    msg += " ⚠ Для радиуса нужна галтельная или шаровая фреза."
+            elif k == "pocket" and t.is_profile:
+                msg = "⚠ Выборка профильной фрезой — убедитесь, что это нужно."
+        self.lb_info.setText(msg)
 
 
 class GridDialog(QDialog):
@@ -1842,6 +1958,11 @@ class SketchTab(QWidget):
         self.tool_btns["select"].setChecked(True)
         og = QGridLayout()
         for n, (name, fn, tip) in enumerate((
+                ("bend", self._bend, "<b>Гнутая деталь…</b><br>Радиус, угол и остаток → плоская заготовка с канавками под изгиб; можно добавить вторую (наружную) деталь для двойного слоя"),
+                ("facade", self._facade, "<b>Фасады…</b><br>Рецепт фасада для любого размера: рамка и филёнка, рамка под стекло, жалюзи, полоски; профиль кромки фрезой из библиотеки. Пресеты можно сохранять"),
+                ("relief", self._relief, "<b>Гравировка рельефа…</b><br>Выбранной области задать рельеф: модель STL (вид сверху) или профиль сечения вдоль контура. Фреза идёт как по выборке, но с учётом высот"),
+                ("toolop", self._tool_op, "<b>Обработка фрезой…</b><br>Выбранным векторам назначить фрезу из библиотеки: паз/выборка, фаска V-фрезой, радиус кромки, отверстие. Передаётся на раскрой и ЧПУ; в авто-режиме траектория строится этой фрезой"),
+                ("boundary", lambda: self.view.start_boundary(), "<b>Создать контур</b><br>Кликните внутрь области, образованной пересечением замкнутых контуров — получится новый контур этой области (как в CorelDRAW). Исходные объекты остаются"),
                 ("close", self._close_sel, "<b>Замкнуть выбранные векторы</b><br>Несколько линий с близкими концами склеиваются в один контур, одиночная разомкнутая кривая замыкается прямым сегментом"),
                 ("combine", self._combine, "<b>Объединить</b><br>Собрать выбранное в один объект (выбирается и двигается целиком)"),
                 ("weld", self._weld, "<b>Слияние</b><br>Выбранные фигуры сливаются по пересечению в одну: остаётся только внешний контур, все внутренние (дыры, вложенные фигуры) удаляются. Не путать с «Объединить» (собрать в один объект с дырами)"),
@@ -2177,6 +2298,24 @@ class SketchTab(QWidget):
 
     def _bool(self, op: str):
         """Операция «объект с объектом»: клик по первому (он остаётся инструментом), затем по второму (он заменяется результатом)."""
+        groups = []                                                     # уже выбранные объекты — по порядку выбора
+        for i in self.view.order:
+            if i in self.view.sel:
+                g = self.sk.group_ids({i})
+                if not any(g & x for x in groups):
+                    groups.append(g)
+        if len(groups) >= 2:                                            # последний выбранный — тот, что меняется; остальные — инструменты
+            target, done = groups[-1], 0
+            msg = ""
+            for tool in groups[:-1]:
+                n, msg, new = self.sk.boolean_pair(op, tool, target)
+                if not n:
+                    break
+                target, done = new, done + 1
+            self.view.rebuild()
+            self.view.set_sel(target)
+            self.lb_status.setText(f"Применено инструментов: {done} из {len(groups) - 1} (последний выбранный объект изменён). {msg}")
+            return
         self.view.start_bool(op)
 
     # ---------------------------------------------------------------- преобразования с точными значениями
@@ -2634,6 +2773,113 @@ class SketchTab(QWidget):
             self.sk.ensure_layer(name)
             self.sk.current_layer = name
             self.view.rebuild()
+
+    def _tool_op(self):
+        """Назначить выбранным замкнутым векторам обработку фрезой из библиотеки."""
+        ids = {e.id for e in self.sk.entities if e.id in self.view.sel and e.is_closed()}
+        if not ids:
+            self.lb_status.setText("Выберите замкнутые векторы (контуры, окружности), которым назначить обработку.")
+            return
+        d = ToolOpDialog(self)
+        if d.exec() != QDialog.Accepted or d.tool() is None:
+            return
+        t, k = d.tool(), d.kind()
+        n = self.sk.apply_op(ids, k, d.depth(), d.sp_allow.value() if k == "pocket" else 0.0, t.name)
+        self.view.rebuild()
+        self._fill_layers()
+        self.lb_status.setText(f"Обработка «{t.name}» назначена: {n} шт. (слой OP_…). Вектор можно скрыть — обработка останется.")
+
+    def _facade(self):
+        """Окно «Фасады»: рецепт строит рамку, окно и обработки для детали любого размера."""
+        from ..cam.tools import load_tools
+        from .facade_dialog import FacadeDialog
+        sel = [e for e in self.sk.entities if e.id in self.view.sel and e.is_closed()]
+        box = None
+        if sel:
+            bs = [e.bbox() for e in sel]
+            box = (min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs))
+        th = 16.0
+        op = parse_layer(self.sk.current_layer)
+        if op.kind == "panel" and op.thickness > 0:
+            th = op.thickness
+        d = FacadeDialog(load_tools(), (box[2] - box[0]) if box else 400.0, (box[3] - box[1]) if box else 700.0, th, box is not None, self)
+        if d.exec() != QDialog.Accepted:
+            return
+        use_sel = box is not None and d.ck_sel.isChecked()
+        ents = d.entities(box[0], box[1], outer=False) if use_sel else d.entities(*self._free_spot(d.sp_w.value()))
+        self.sk.snapshot()
+        ids = set()
+        for e in ents:
+            ids.add(self.sk.add(e, snap=False).id)
+        self.view.rebuild()
+        self._fill_layers()
+        self.view.set_sel(ids)
+        self.lb_status.setText(f"Фасад «{d.recipe().name}»: добавлено объектов {len(ids)}. Слои обработок созданы автоматически.")
+
+    def _free_spot(self, w: float):
+        """Свободное место справа от всего нарисованного."""
+        if not self.sk.entities:
+            return 0.0, 0.0
+        bs = [e.bbox() for e in self.sk.entities]
+        return max(b[2] for b in bs) + 50.0, min(b[1] for b in bs)
+
+    def _relief(self):
+        """Рельеф на выбранную область: карта высот из STL или из профиля сечения; слой OP_RELIEF_…@id."""
+        from PySide6.QtWidgets import QApplication
+        from ..cam import heightmap as H
+        from ..cam.tools import load_tools
+        from ..sketch.model import tool_layer_name
+        from .relief_dialog import ReliefDialog
+        ids = {e.id for e in self.sk.entities if e.id in self.view.sel and e.is_closed()}
+        loops = self.sk.region_loops(ids)
+        if not loops:
+            self.lb_status.setText("Выберите замкнутый контур (область рельефа).")
+            return
+        d = ReliefDialog(load_tools(), self)
+        if d.exec() != QDialog.Accepted or d.tool() is None:
+            return
+        depth, step = d.sp_d.value(), d.sp_step.value()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            if d.cb_src.currentData() == "stl":
+                if not d.ed_stl.text().strip():
+                    self.lb_status.setText("Не выбран файл STL.")
+                    return
+                hm = H.from_stl(H.load_stl(d.ed_stl.text().strip()), loops, depth, step, invert=d.ck_inv.isChecked())
+            else:
+                prof = H.profile_points(d.cb_prof.currentData(), d.sp_w.value(), depth, d.custom_points())
+                hm = H.from_profile(loops, prof, step)
+            rid = H.new_id()
+            hm.save(H.relief_path(rid))
+        except Exception as ex:  # noqa: BLE001
+            self.lb_status.setText(f"Рельеф не создан: {ex}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        t = d.tool()
+        n = self.sk.apply_op(ids, "relief", hm.max_depth, d.sp_allow.value(), f"{t.name}@{rid}")
+        self.view.rebuild()
+        self._fill_layers()
+        self.lb_status.setText(f"Рельеф назначен: глубина до {hm.max_depth:g} мм, фреза «{t.name}», карта {rid}. Траектории — в авто-режиме Производства.")
+
+    def _bend(self):
+        """Гнутая деталь: заготовка с поперечными канавками под изгиб заданного радиуса и угла."""
+        from ..cam.tools import load_tools
+        from .bend_dialog import BendDialog
+        th = 16.0
+        op = parse_layer(self.sk.current_layer)
+        if op.kind == "panel" and op.thickness > 0:
+            th = op.thickness
+        d = BendDialog(load_tools(), th, self)
+        if d.exec() != QDialog.Accepted:
+            return
+        ents, info = d.entities(*self._free_spot(0.0))
+        self.sk.snapshot()
+        ids = {self.sk.add(e, snap=False).id for e in ents}
+        self.view.rebuild()
+        self._fill_layers()
+        self.view.set_sel(ids)
+        self.lb_status.setText(f"Гнутая деталь: канавок {info['n']}, шаг {info['pitch']:.1f} мм, развёртка {info['total_len']:.1f} мм." + (" ⚠ " + "; ".join(info["warn"]) if info["warn"] else ""))
 
     def _to_layer(self):
         if not self.view.sel:

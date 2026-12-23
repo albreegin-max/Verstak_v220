@@ -14,13 +14,15 @@ _SKIP = ("loop", "tool")
 
 def loops_to_list(loops) -> list:
     return [{"id": l.id, "sheet": l.sheet, "kind": l.kind, "pts": np.round(np.asarray(l.pts, float), 4).tolist(), "name": l.name,
-             "layer": l.layer, "depth": l.depth, "diameter": l.diameter, "part": l.part} for l in loops]
+             "layer": l.layer, "depth": l.depth, "diameter": l.diameter, "part": l.part,
+             "sub": l.sub, "relief": l.relief, "mat": None if l.mat is None else list(l.mat), "op_tool": l.op_tool, "allowance": l.allowance, "back": l.back} for l in loops]
 
 
 def loops_from_list(rows) -> list:
     return [Loop(id=int(d["id"]), sheet=int(d["sheet"]), kind=d["kind"], pts=np.array(d["pts"], float), name=d.get("name", ""),
                  layer=d.get("layer", ""), depth=float(d.get("depth", 0.0)), diameter=float(d.get("diameter", 0.0)),
-                 part=int(d.get("part", -1))) for d in rows]
+                 part=int(d.get("part", -1)), sub=d.get("sub", ""), relief=d.get("relief", ""), mat=(tuple(d["mat"]) if d.get("mat") else None), op_tool=d.get("op_tool", ""),
+                 allowance=float(d.get("allowance", 0.0)), back=bool(d.get("back", False))) for d in rows]
 
 
 def paths_to_list(paths) -> list:

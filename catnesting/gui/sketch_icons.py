@@ -29,7 +29,40 @@ def _dot(p, x, y, col=ACC, r=2.2):
 def _draw(name: str, p: QPainter):
     p.setPen(_pen())
     p.setBrush(Qt.NoBrush)
-    if name == "line":
+    if name == "toolop":                              # фреза над кромкой со срезом
+        p.drawPolyline(QPolygonF([QPointF(4, 24), QPointF(4, 14), QPointF(12, 14), QPointF(20, 22), QPointF(24, 22)]))
+        p.setPen(_pen(ACC, 1.8))
+        p.drawLine(QPointF(14, 3), QPointF(14, 10))
+        p.drawPolyline(QPolygonF([QPointF(10, 10), QPointF(14, 16), QPointF(18, 10)]))
+    elif name == "facade":                            # дверца: рамка и филёнка
+        p.drawRoundedRect(QRectF(5, 3, 18, 22), 2, 2)
+        p.setPen(_pen(ACC, 1.6))
+        p.drawRect(QRectF(9, 7, 10, 14))
+    elif name == "relief":                            # волнистый рельеф
+        pa = QPainterPath()
+        pa.moveTo(3, 18)
+        pa.cubicTo(8, 6, 12, 6, 14, 14)
+        pa.cubicTo(16, 22, 20, 22, 25, 10)
+        p.drawPath(pa)
+        p.setPen(_pen(ACC, 1.6))
+        p.drawLine(QPointF(3, 24), QPointF(25, 24))
+    elif name == "bend":                              # изогнутая полоса с канавками
+        pa = QPainterPath()
+        pa.moveTo(3, 22)
+        pa.lineTo(12, 22)
+        pa.arcTo(QRectF(4, 6, 16, 16), 270, 180)
+        pa.lineTo(24, 6)
+        p.drawPath(pa)
+        p.setPen(_pen(ACC, 1.6))
+        for yy in (9, 13, 17):
+            p.drawLine(QPointF(15, yy), QPointF(19, yy))
+    elif name == "boundary":
+        p.drawRect(QRectF(4, 8, 14, 14))
+        p.drawRect(QRectF(10, 4, 14, 14))
+        p.setPen(_pen(ACC, 1.8))
+        p.drawRect(QRectF(10, 8, 8, 10))
+        _dot(p, 14, 13)
+    elif name == "line":
         p.drawLine(QPointF(5, 23), QPointF(23, 5))
         _dot(p, 5, 23)
         _dot(p, 23, 5)
@@ -105,26 +138,20 @@ def _draw(name: str, p: QPainter):
         b = QPainterPath()
         b.addEllipse(QPointF(18, 14), 8, 8)
         res = {"union": a.united(b), "diff": a.subtracted(b), "inter": a.intersected(b)}[name]
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(QColor(255, 122, 26, 190)))
-        p.drawPath(res)
         p.setBrush(Qt.NoBrush)
-        pen = _pen(FG, 1.3)
-        pen.setStyle(Qt.DashLine if name != "union" else Qt.SolidLine)
-        p.setPen(_pen(FG, 1.4))
+        p.setPen(_pen(FG, 1.1))
         p.drawPath(a)
         p.drawPath(b)
+        p.setPen(_pen(ACC, 2.0))                      # результат — контуром, без заливки (как остальные значки)
+        p.drawPath(res)
     elif name == "weld":
         a = QPainterPath()
         a.addEllipse(QPointF(11, 14), 8, 8)
         b = QPainterPath()
         b.addEllipse(QPointF(18, 14), 8, 8)
         res = a.united(b)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(QColor(255, 122, 26, 190)))
-        p.drawPath(res)
         p.setBrush(Qt.NoBrush)
-        p.setPen(_pen(FG, 1.4))
+        p.setPen(_pen(ACC, 2.0))
         p.drawPath(res)
     elif name == "undo":
         pa = QPainterPath(QPointF(8, 12))
@@ -168,7 +195,7 @@ def _draw(name: str, p: QPainter):
             ref = 14
             rects = [QRectF(ref - 8, 6, 16, 6), QRectF(ref - 4.5, 16, 9, 6)]
         p.setPen(_pen(FG, 1.4))
-        p.setBrush(QBrush(QColor(110, 150, 215)))
+        p.setBrush(Qt.NoBrush)
         for r in rects:
             p.drawRect(r)
         p.setPen(_pen(ACC, 2.2))
@@ -182,7 +209,7 @@ def _draw(name: str, p: QPainter):
             p.rotate(90)
         boxes = [QRectF(3, 8, 5, 12), QRectF(11.5, 5, 5, 18), QRectF(20, 10, 5, 8)]
         p.setPen(_pen(FG, 1.4))
-        p.setBrush(QBrush(QColor(110, 150, 215)))
+        p.setBrush(Qt.NoBrush)
         for b in boxes:
             p.drawRect(b)
         p.setPen(_pen(ACC, 1.8))
@@ -197,21 +224,14 @@ def _draw(name: str, p: QPainter):
                 p.drawLine(QPointF(x1 - 0.6, 12), QPointF(x1 - 0.6, 16))
         p.restore()
     elif name == "measure":                      # жёлтая рулетка (строительная): корпус, катушка и выдвинутая лента с делениями
-        Y = QColor(255, 205, 40)
-        D = QColor(60, 48, 10)
-        p.setPen(QPen(D, 1.2))
-        p.setBrush(QBrush(Y))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(_pen(FG, 1.6))
         p.drawRoundedRect(QRectF(3.5, 6.5, 14, 15), 4, 4)
-        p.setBrush(QBrush(QColor(40, 42, 50)))
-        p.drawEllipse(QPointF(10.5, 14), 3.6, 3.6)
-        p.setPen(QPen(D, 1.0))
-        p.setBrush(QBrush(Y))
-        p.drawRect(QRectF(17.5, 17.5, 8.5, 3.2))           # лента
-        p.setPen(QPen(D, 1.0))
+        p.drawEllipse(QPointF(10.5, 14), 3.2, 3.2)
+        p.setPen(_pen(ACC, 1.8))
+        p.drawRect(QRectF(17.5, 17.5, 8.5, 3.2))           # лента — акцент
         for k in range(0, 4):
             p.drawLine(QPointF(19.5 + k * 2, 17.5), QPointF(19.5 + k * 2, 18.9 if k % 2 else 19.6))
-        p.setPen(QPen(D, 1.4))
-        p.drawLine(QPointF(26, 16.3), QPointF(26, 21.9))   # крючок
         p.setPen(_pen())
         p.setBrush(Qt.NoBrush)
     elif name == "close":

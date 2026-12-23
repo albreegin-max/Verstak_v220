@@ -59,7 +59,8 @@ def load_cut_map(path: str):
             depth = float(getattr(info, "depth", 0.0) or 0.0)
             diam = float(getattr(info, "diameter", 0.0) or 0.0)
             kind = "drill" if k == "drill" else "pocket" if k == "pocket" else "inner" if k == "cut_inner" else "outer"
-        loops.append(Loop(id=len(loops), sheet=0, kind=kind, pts=q, layer=lay, depth=depth, diameter=diam))
+        loops.append(Loop(id=len(loops), sheet=0, kind=kind, pts=q, layer=lay, depth=depth, diameter=diam, sub=getattr(info, "sub", ""),
+                          op_tool=getattr(info, "tool", ""), relief=getattr(info, "relief", ""), allowance=float(getattr(info, "allowance", 0.0) or 0.0), back=bool(getattr(info, "back", False))))
     # номера деталей: внутренние контуры и глухие — к наименьшему внешнему, который их содержит
     outs = [l for l in loops if l.kind == "outer"]
     for n, l in enumerate(outs):

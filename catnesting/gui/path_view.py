@@ -18,6 +18,9 @@ COL_SEL = QColor(255, 122, 26)
 COL_DONE = QColor(110, 118, 130)
 COL_DRILL = QColor(230, 110, 230)
 COL_POCKET = QColor(240, 215, 80)
+COL_CHAMFER = QColor(90, 220, 140)
+COL_FILLET = QColor(90, 200, 255)
+SUB_COLOR = {"chamfer": COL_CHAMFER, "fillet": COL_FILLET, "relief": QColor(255, 210, 74)}
 KIND_COLOR = {"outer": COL_OUTER, "inner": COL_INNER, "drill": COL_DRILL, "pocket": COL_POCKET}
 
 
@@ -42,7 +45,7 @@ class LoopItem(QGraphicsPathItem):
         self.restyle()
 
     def restyle(self):
-        base = KIND_COLOR.get(self.loop.kind, COL_OUTER)
+        base = SUB_COLOR.get(getattr(self.loop, "sub", "")) or KIND_COLOR.get(self.loop.kind, COL_OUTER)
         if self.isSelected():
             pen = QPen(COL_SEL, 0)
             pen.setCosmetic(True)
@@ -53,6 +56,12 @@ class LoopItem(QGraphicsPathItem):
             pen.setCosmetic(True)
             pen.setWidthF(1.8 if self.hover else 1.2)
             self.setBrush(QBrush(QColor(255, 255, 255, 28 if self.hover else 0)))
+            if getattr(self.loop, "back", False):          # обратная сторона: пурпурный пунктир и штриховка
+                pen = QPen(QColor(220, 90, 255), 0)
+                pen.setCosmetic(True)
+                pen.setWidthF(1.8 if self.hover else 1.4)
+                pen.setStyle(Qt.DashLine)
+                self.setBrush(QBrush(QColor(220, 90, 255, 60), Qt.BDiagPattern))
         if self.outside and not self.isSelected():
             pen = QPen(QColor(255, 70, 70), 0)
             pen.setCosmetic(True)
